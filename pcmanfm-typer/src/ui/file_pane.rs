@@ -37,6 +37,7 @@ pub struct PaneCallbacks {
     pub get_devices: Rc<dyn Fn() -> Vec<KdeDevice>>,
 }
 
+#[derive(Clone)]
 struct FlatRow {
     entry: FileEntry,
     depth: usize,

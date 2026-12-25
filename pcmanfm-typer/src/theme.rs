@@ -154,7 +154,7 @@ window.typer-window {{
 
 pub fn apply_theme(provider: &CssProvider, gtk_cfg: &GtkConfig, is_dark: bool, bg_alpha: f64) {
     let css = build_css(gtk_cfg, is_dark, bg_alpha);
-    provider.load_from_data(&css);
+    provider.load_from_string(&css);
 
     if let Some(settings) = gtk4::Settings::default() {
         settings.set_gtk_application_prefer_dark_theme(is_dark);

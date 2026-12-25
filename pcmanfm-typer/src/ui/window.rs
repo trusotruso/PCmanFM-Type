@@ -246,11 +246,13 @@ pub fn build_main_window(app: &Application) {
         let status = set_status.clone();
         let rb = refresh_both.clone();
 
+        let tp_lp = lp.clone();
+        let tp_rp = rp.clone();
         let target_pane = move || -> Option<Rc<FilePane>> {
             if is_left {
-                lp.borrow().clone()
+                tp_lp.borrow().clone()
             } else {
-                rp.borrow().clone()
+                tp_rp.borrow().clone()
             }
         };
 
@@ -284,9 +286,10 @@ pub fn build_main_window(app: &Application) {
         let win_pr = win.clone();
         let rb_pr = rb.clone();
 
+        let focus_al = al.clone();
         PaneCallbacks {
             on_focus: Rc::new(move || {
-                *al.borrow_mut() = is_left;
+                *focus_al.borrow_mut() = is_left;
                 rb_sel();
             }),
             on_navigate: Rc::new(move |path| {
