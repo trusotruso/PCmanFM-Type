@@ -1,0 +1,36 @@
+[package]
+name = "pcmanfm-typer"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+description = "GTK4-native PCManFM + Dolphin clone written in Rust with background-only opacity, KDE Connect D-Bus integration, and Windows-style type-ahead jump navigation"
+authors = ["PCmanFM-TypeR Contributors"]
+
+[[bin]]
+name = "pcmanfm-typer"
+path = "src/main.rs"
+
+[features]
+default = []
+# Enable real PTY terminal via libvte-2.91-gtk4 (optional system library)
+vte-terminal = ["dep:vte4"]
+
+[dependencies]
+gtk4 = { version = "0.9", features = ["v4_14"] }
+glib = "0.20"
+gio = "0.20"
+gdk4 = "0.9"
+zbus = { version = "5", default-features = false, features = ["blocking", "tokio"] }
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "6"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+thiserror = "2"
+mime_guess = "2"
+percent-encoding = "2"
+vte4 = { version = "0.8", optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = "symbols"

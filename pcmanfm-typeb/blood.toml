@@ -1,0 +1,18 @@
+[package]
+name = "pcmanfm-typeb"
+version = "0.1.0"
+edition = "2026"
+license = "GPL-2.0-or-later"
+description = "GTK-native PCManFM + Dolphin clone written in Blood"
+
+[dependencies]
+gtk4 = "0.9"
+pango = "0.19"
+dbus_zbus = "4.2"
+
+[capabilities]
+required = ["std.sys.Fs", "std.sys.Env", "std.sys.Clock", "gtk.Shell", "kdeconnect.Daemon"]
+
+[build]
+target = "native-linux"
+opt_level = 3

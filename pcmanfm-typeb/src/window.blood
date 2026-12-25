@@ -1,0 +1,75 @@
+module window
+
+import gtk_config
+import kdeconnect
+import typeahead
+import vfs
+
+pub enum Action {
+    ToggleSplitView,
+    ToggleTerminal,
+    ToggleInfoPanel,
+    ToggleHidden,
+    EditLocationBar,
+    NewTab,
+    ToggleFilterBar,
+    Undo,
+}
+
+pub struct PaneState {
+    pub path: str,
+    pub entries: Vec<vfs.DirEntry>,
+    pub selected: Option<usize>,
+    pub expanded_folders: Vec<str>,
+    pub filter_text: str,
+    pub typeahead: typeahead.TypeAheadBuffer,
+}
+
+pub struct AppWindow {
+    pub title: str,
+    pub gtk_cfg: gtk_config.GtkConfig,
+    pub bg_alpha: f32,
+    pub blur_px: u8,
+    pub split_view: bool,
+    pub show_terminal: bool,
+    pub show_info_panel: bool,
+    pub show_hidden: bool,
+    pub left: PaneState,
+    pub right: PaneState,
+    pub devices: Vec<kdeconnect.Device>,
+}
+
+impl AppWindow {
+    // Emits GTK4 CSS targeting only background-color RGBA so glyphs remain at alpha 1.0
+    pub fn build_opacity_css(&self) -> str {
+        let base_rgb = if self.gtk_cfg.prefer_dark_theme ?? true {
+            "26, 30, 37"
+        } else {
+            "245, 246, 248"
+        }
+        let surface_rgb = if self.gtk_cfg.prefer_dark_theme ?? true {
+            "31, 36, 44"
+        } else {
+            "255, 255, 255"
+        }
+
+        "
+        window.pcmanfm-typeb {
+            background-color: rgba(${base_rgb}, ${self.bg_alpha});
+            font-family: ${self.gtk_cfg.font_name};
+            font-size: ${self.gtk_cfg.font_size_px}px;
+        }
+        .fm-surface {
+            background-color: rgba(${surface_rgb}, ${self.bg_alpha});
+        }
+        .fm-label, .fm-icon {
+            opacity: 1.0;
+        }
+        "
+    }
+
+    pub fn set_background_alpha(&mut self, alpha: f32) -> () needs { gtk.Shell } fails { UiError } {
+        self.bg_alpha = alpha.clamp(0.25, 1.0)
+        gtk.Shell.apply_css(self.build_opacity_css())?
+    }
+}

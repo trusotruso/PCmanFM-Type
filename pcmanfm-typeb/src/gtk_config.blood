@@ -1,0 +1,128 @@
+module gtk_config
+
+pub enum ToolbarStyle {
+    Icons,
+    BothHoriz,
+    Text,
+}
+
+pub struct GtkConfig {
+    pub theme_name: str,
+    pub prefer_dark_theme: Option<bool>,
+    pub font_name: str,
+    pub font_size_px: u8,
+    pub icon_theme_name: str,
+    pub cursor_theme_name: str,
+    pub enable_animations: bool,
+    pub toolbar_style: ToolbarStyle,
+    pub accent_hex: str,
+}
+
+pub fn default_config() -> GtkConfig {
+    GtkConfig {
+        theme_name: "Adwaita",
+        prefer_dark_theme: Option.None,
+        font_name: "system-ui",
+        font_size_px: 13,
+        icon_theme_name: "Papirus",
+        cursor_theme_name: "Bibata-Modern-Classic",
+        enable_animations: true,
+        toolbar_style: ToolbarStyle.Icons,
+        accent_hex: "#3584e4",
+    }
+}
+
+pub fn load_system_gtk_config() -> GtkConfig needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let xdg = std.sys.Env.get("XDG_CONFIG_HOME")
+        ?? "${std.sys.Env.get("HOME") ?? "/home/user"}/.config"
+
+    let gtk4_path = "${xdg}/gtk-4.0/settings.ini"
+    let gtk3_path = "${xdg}/gtk-3.0/settings.ini"
+
+    let raw = if std.sys.Fs.exists(gtk4_path) {
+        std.sys.Fs.read_text(gtk4_path)?
+    } else if std.sys.Fs.exists(gtk3_path) {
+        std.sys.Fs.read_text(gtk3_path)?
+    } else {
+        return default_config()
+    }
+
+    parse_settings_ini(raw)
+}
+
+pub fn parse_settings_ini(raw: str) -> GtkConfig {
+    let mut cfg = default_config()
+
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") || trimmed.starts_with("[") {
+            continue
+        }
+        let pair = trimmed.split_once("=")
+        match pair {
+            Option.Some((k, v)) => apply_key(&mut cfg, k.trim().to_lower(), v.trim()),
+            Option.None => (),
+        }
+    }
+
+    cfg
+}
+
+fn apply_key(cfg: &mut GtkConfig, key: str, value: str) -> () {
+    match key {
+        "gtk-theme-name" => {
+            cfg.theme_name = value
+            cfg.accent_hex = accent_for_theme(value)
+        }
+        "gtk-application-prefer-dark-theme" => {
+            cfg.prefer_dark_theme = match value.to_lower() {
+                "1" | "true" | "yes" => Option.Some(true),
+                "0" | "false" | "no" => Option.Some(false),
+                _ => Option.None,
+            }
+        }
+        "gtk-font-name" => {
+            let (name, size) = parse_font_spec(value)
+            cfg.font_name = name
+            cfg.font_size_px = size
+        }
+        "gtk-icon-theme-name" => cfg.icon_theme_name = value,
+        "gtk-cursor-theme-name" => cfg.cursor_theme_name = value,
+        "gtk-enable-animations" => {
+            let low = value.to_lower()
+            cfg.enable_animations = !(low == "0" || low == "false" || low == "no")
+        }
+        "gtk-toolbar-style" => {
+            let low = value.to_lower()
+            cfg.toolbar_style = if low.contains("both") {
+                ToolbarStyle.BothHoriz
+            } else if low.contains("text") {
+                ToolbarStyle.Text
+            } else {
+                ToolbarStyle.Icons
+            }
+        }
+        _ => (),
+    }
+}
+
+fn accent_for_theme(theme_name: str) -> str {
+    let low = theme_name.to_lower()
+    if low.contains("breeze") { "#3daee9" }
+    else if low.contains("nord") { "#5e81ac" }
+    else if low.contains("gruvbox") { "#d79921" }
+    else if low.contains("catppuccin") { "#89b4fa" }
+    else if low.contains("yaru") || low.contains("mint") { "#e95420" }
+    else { "#3584e4" }
+}
+
+fn parse_font_spec(spec: str) -> (str, u8) {
+    let parts = spec.split_whitespace()
+    if parts.len() < 2 {
+        return (spec, 13)
+    }
+    let last = parts[parts.len() - 1]
+    let size = std.num.parse_u8(last) ?? 13
+    let name = parts[0..parts.len() - 1].join(" ")
+    (name, size.clamp(11, 16))
+}

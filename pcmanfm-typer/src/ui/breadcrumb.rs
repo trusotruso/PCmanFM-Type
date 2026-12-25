@@ -1,0 +1,139 @@
+use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
+
+use gtk4::prelude::*;
+use gtk4::{Box as GtkBox, Button, Entry, Image, Orientation, ScrolledWindow, Stack};
+
+pub struct BreadcrumbBar {
+    pub root: GtkBox,
+    stack: Stack,
+    segments_box: GtkBox,
+    entry: Entry,
+}
+
+impl BreadcrumbBar {
+    pub fn new(on_navigate: Rc<dyn Fn(PathBuf)>) -> Self {
+        let root = GtkBox::new(Orientation::Horizontal, 4);
+        root.set_margin_start(6);
+        root.set_margin_end(6);
+        root.set_margin_top(4);
+        root.set_margin_bottom(4);
+
+        let stack = Stack::new();
+        stack.set_hexpand(true);
+
+        let segments_box = GtkBox::new(Orientation::Horizontal, 2);
+        let scroller = ScrolledWindow::new();
+        scroller.set_policy(gtk4::PolicyType::Automatic, gtk4::PolicyType::Never);
+        scroller.set_child(Some(&segments_box));
+        scroller.set_hexpand(true);
+        stack.add_named(&scroller, Some("crumbs"));
+
+        let entry = Entry::new();
+        entry.set_hexpand(true);
+        entry.add_css_class("typer-mono");
+        stack.add_named(&entry, Some("edit"));
+
+        stack.set_visible_child_name("crumbs");
+
+        let edit_btn = Button::from_icon_name("document-edit-symbolic");
+        edit_btn.add_css_class("flat");
+        edit_btn.set_tooltip_text(Some("Edit Path (Ctrl+L)"));
+
+        let stack_for_btn = stack.clone();
+        let entry_for_btn = entry.clone();
+        edit_btn.connect_clicked(move |_| {
+            stack_for_btn.set_visible_child_name("edit");
+            entry_for_btn.grab_focus();
+            entry_for_btn.select_region(0, -1);
+        });
+
+        let stack_for_act = stack.clone();
+        let nav_cb = on_navigate.clone();
+        entry.connect_activate(move |e| {
+            let text = e.text().to_string();
+            let expanded = expand_tilde(&text);
+            stack_for_act.set_visible_child_name("crumbs");
+            nav_cb(expanded);
+        });
+
+        let key_ctrl = gtk4::EventControllerKey::new();
+        let stack_for_esc = stack.clone();
+        key_ctrl.connect_key_pressed(move |_, key, _, _| {
+            if key == gdk4::Key::Escape {
+                stack_for_esc.set_visible_child_name("crumbs");
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        entry.add_controller(key_ctrl);
+
+        root.append(&stack);
+        root.append(&edit_btn);
+
+        Self {
+            root,
+            stack,
+            segments_box,
+            entry,
+        }
+    }
+
+    pub fn set_path(&self, path: &Path, is_active: bool, on_navigate: Rc<dyn Fn(PathBuf)>) {
+        if is_active {
+            self.root.add_css_class("typer-breadcrumb-active");
+        } else {
+            self.root.remove_css_class("typer-breadcrumb-active");
+        }
+
+        self.entry.set_text(&path.to_string_lossy());
+
+        while let Some(child) = self.segments_box.first_child() {
+            self.segments_box.remove(&child);
+        }
+
+        let icon = Image::from_icon_name("drive-harddisk-symbolic");
+        icon.set_margin_end(4);
+        self.segments_box.append(&icon);
+
+        let mut acc = PathBuf::new();
+        let components: Vec<Component<'_>> = path.components().collect();
+        for (i, comp) in components.iter().enumerate() {
+            if i > 1 {
+                let sep = Image::from_icon_name("go-next-symbolic");
+                sep.add_css_class("typer-muted");
+                self.segments_box.append(&sep);
+            }
+            acc.push(comp.as_os_str());
+            let label = match comp {
+                Component::RootDir => "/".to_string(),
+                other => other.as_os_str().to_string_lossy().to_string(),
+            };
+            let btn = Button::with_label(&label);
+            btn.add_css_class("flat");
+            let target = acc.clone();
+            let nav = on_navigate.clone();
+            btn.connect_clicked(move |_| nav(target.clone()));
+            self.segments_box.append(&btn);
+        }
+    }
+
+    pub fn start_edit(&self) {
+        self.stack.set_visible_child_name("edit");
+        self.entry.grab_focus();
+        self.entry.select_region(0, -1);
+    }
+}
+
+fn expand_tilde(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        return dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}

@@ -1,0 +1,68 @@
+module vfs
+
+pub enum EntryKind {
+    Folder,
+    File,
+    Symlink,
+}
+
+pub enum SortField {
+    Name,
+    Size,
+    Modified,
+    Type,
+}
+
+pub struct DirEntry {
+    pub name: str,
+    pub path: str,
+    pub kind: EntryKind,
+    pub size: u64,
+    pub modified_ms: u64,
+    pub permissions: str,
+    pub hidden: bool,
+}
+
+pub fn normalize_path(raw: str) -> str {
+    if raw.is_empty() {
+        return "/"
+    }
+    let mut parts: Vec<str> = []
+    for seg in raw.split("/") {
+        match seg {
+            "" | "." => (),
+            ".." => { parts.pop() },
+            s => parts.push(s),
+        }
+    }
+    "/${parts.join("/")}"
+}
+
+pub fn list_dir(path: str, show_hidden: bool) -> Vec<DirEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read_dir(path)?
+    raw.filter(|entry| show_hidden || !entry.name.starts_with("."))
+       .collect()
+}
+
+pub fn sort_entries(entries: &mut [DirEntry], field: SortField, asc: bool, dirs_first: bool) -> () {
+    entries.sort_by(|a, b| {
+        if dirs_first && a.kind != b.kind {
+            if a.kind == EntryKind.Folder { return -1 }
+            if b.kind == EntryKind.Folder { return 1 }
+        }
+        let ord = match field {
+            SortField.Name => a.name.to_lower().cmp(b.name.to_lower()),
+            SortField.Size => a.size.cmp(b.size),
+            SortField.Modified => a.modified_ms.cmp(b.modified_ms),
+            SortField.Type => extension(a.name).cmp(extension(b.name)),
+        }
+        if asc { ord } else { -ord }
+    })
+}
+
+fn extension(name: str) -> str {
+    match name.rsplit_once(".") {
+        Option.Some((_, ext)) => ext.to_lower(),
+        Option.None => "",
+    }
+}

@@ -1,0 +1,60 @@
+module main
+
+import gtk_config
+import kdeconnect
+import typeahead
+import vfs
+import window
+
+pub fn main() -> () needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    gtk.Shell,
+    kdeconnect.Daemon,
+} fails {
+    std.sys.IoError,
+    window.UiError,
+} {
+    let config = gtk_config.load_system_gtk_config()?
+    let home = std.sys.Env.get("HOME") ?? "/home/user"
+    let start_path = vfs.normalize_path(home)
+
+    let initial_entries = vfs.list_dir(start_path, false)?
+    let devices = kdeconnect.list_devices() ?? []
+
+    let mut app = window.AppWindow.new(
+        title: "PCmanFM-TypeB",
+        gtk_cfg: move config,
+        initial_path: start_path,
+        initial_entries: move initial_entries,
+        devices: move devices,
+        bg_alpha: 0.88,
+        blur_px: 14,
+    )?
+
+    app.register_shortcut("F3", window.Action.ToggleSplitView)
+    app.register_shortcut("F4", window.Action.ToggleTerminal)
+    app.register_shortcut("F11", window.Action.ToggleInfoPanel)
+    app.register_shortcut("Ctrl+H", window.Action.ToggleHidden)
+    app.register_shortcut("Ctrl+L", window.Action.EditLocationBar)
+    app.register_shortcut("Ctrl+T", window.Action.NewTab)
+    app.register_shortcut("Ctrl+I", window.Action.ToggleFilterBar)
+    app.register_shortcut("Ctrl+Z", window.Action.Undo)
+
+    // Keystrokes in a focused file view run Windows-style jump instead of search
+    app.on_pane_printable_key(|pane, ch, now_ms| {
+        let hit = pane.typeahead.handle_key(ch, pane.visible_names(), pane.selected_index(), now_ms)
+        match hit {
+            Option.Some(idx) => pane.select_and_scroll(idx),
+            Option.None => (),
+        }
+    })
+
+    app.on_opacity_change(|alpha| {
+        // Background-only RGBA channel; Pango text and icons remain crisp at alpha 1.0
+        app.set_background_alpha(alpha.clamp(0.25, 1.0))?
+    })
+
+    app.run()?
+}

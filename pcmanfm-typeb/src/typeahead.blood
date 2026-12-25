@@ -1,0 +1,80 @@
+module typeahead
+
+// Windows Explorer-style jump-to-file state machine.
+// Printable keys never open search; they cycle or match prefixes inside the active pane.
+pub struct TypeAheadBuffer {
+    pub prefix: str,
+    pub last_key_ms: u64,
+    pub reset_window_ms: u64,
+}
+
+impl TypeAheadBuffer {
+    pub fn new() -> TypeAheadBuffer {
+        TypeAheadBuffer {
+            prefix: "",
+            last_key_ms: 0,
+            reset_window_ms: 800,
+        }
+    }
+
+    pub fn clear(&mut self) -> () {
+        self.prefix = ""
+        self.last_key_ms = 0
+    }
+
+    pub fn handle_key(
+        &mut self,
+        ch: str,
+        names: &[str],
+        current_index: Option<usize>,
+        now_ms: u64,
+    ) -> Option<usize> {
+        if names.is_empty() {
+            return Option.None
+        }
+
+        let needle = ch.to_lower()
+        let expired = now_ms - self.last_key_ms > self.reset_window_ms
+
+        // Repeated single key cycles forward through all items starting with that letter
+        let is_repeat_single = !expired && self.prefix == needle && needle.len() == 1
+
+        if expired || is_repeat_single {
+            self.prefix = needle
+        } else {
+            self.prefix = "${self.prefix}${needle}"
+        }
+        self.last_key_ms = now_ms
+
+        if is_repeat_single {
+            let start = match current_index {
+                Option.Some(i) => (i + 1) % names.len(),
+                Option.None => 0,
+            }
+            return find_wrap(names, self.prefix, start)
+        }
+
+        let found = find_wrap(names, self.prefix, 0)
+        if found.is_none() && self.prefix.len() > 1 {
+            // Fall back to jumping by the newest key alone
+            self.prefix = needle
+            let next_start = match current_index {
+                Option.Some(i) => (i + 1) % names.len(),
+                Option.None => 0,
+            }
+            return find_wrap(names, needle, next_start)
+        }
+        found
+    }
+}
+
+fn find_wrap(names: &[str], prefix: str, start: usize) -> Option<usize> {
+    let total = names.len()
+    for offset in 0..total {
+        let idx = (start + offset) % total
+        if names[idx].to_lower().starts_with(prefix) {
+            return Option.Some(idx)
+        }
+    }
+    Option.None
+}

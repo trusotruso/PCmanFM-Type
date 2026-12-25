@@ -1,0 +1,6 @@
+{
+  "name": "PCManFM",
+  "description": "A PCManFM-inspired Linux file manager with window background opacity control, KDE Dolphin power features, KDE Connect device management, Windows-style type-ahead jump navigation, and system/GTK config theming.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,59 @@
+module kdeconnect
+
+pub enum DeviceKind {
+    Phone,
+    Laptop,
+    Tablet,
+    Handheld,
+}
+
+pub struct Device {
+    pub id: str,
+    pub name: str,
+    pub kind: DeviceKind,
+    pub online: bool,
+    pub paired: bool,
+    pub mounted: bool,
+    pub battery: u8,
+    pub charging: bool,
+    pub ip: str,
+}
+
+pub struct TransferProgress {
+    pub device_id: str,
+    pub file_name: str,
+    pub bytes_sent: u64,
+    pub bytes_total: u64,
+}
+
+pub fn list_devices() -> Vec<Device> needs { kdeconnect.Daemon } fails { std.sys.IoError } {
+    kdeconnect.Daemon.dbus_list_paired()
+}
+
+pub fn ping_device(device_id: str) -> () needs { kdeconnect.Daemon } fails { std.sys.IoError } {
+    kdeconnect.Daemon.dbus_send_ping(device_id, "Ping from PCmanFM-TypeB")
+}
+
+pub fn mount_sftp(device_id: str) -> str needs { kdeconnect.Daemon, std.sys.Fs } fails { std.sys.IoError } {
+    let mount_point = kdeconnect.Daemon.sftp_mount(device_id)?
+    mount_point
+}
+
+pub fn share_file(
+    device_id: str,
+    local_path: str,
+    on_progress: fn(TransferProgress) -> (),
+) -> () needs { kdeconnect.Daemon, std.sys.Fs } fails { std.sys.IoError } {
+    let meta = std.sys.Fs.stat(local_path)?
+    let fd = std.sys.Fs.open(local_path, std.sys.OpenHow.ReadOnly)?
+    defer std.sys.Fs.close_quiet(move fd)
+
+    kdeconnect.Daemon.share_stream(device_id, fd, meta.size, |sent| {
+        on_progress(TransferProgress {
+            device_id,
+            file_name: meta.name,
+            bytes_sent: sent,
+            bytes_total: meta.size,
+        })
+    })?
+}
