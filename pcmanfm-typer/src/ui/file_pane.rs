@@ -1320,12 +1320,31 @@ fn show_item_context_popover(
                         &menu,
                         lbl,
                         None,
-                        Box::new(move || match vfs::extract_archive(&ap, sub) {
-                            Ok(_) => {
-                                nav_ext(dir.clone());
-                                st_ext(format!("Extracted {}", ap.file_name().unwrap_or_default().to_string_lossy()));
-                            }
-                            Err(e) => er_ext("Extract Failed".into(), e.to_string()),
+                        Box::new(move || {
+                            let fname = ap
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .to_string();
+                            st_ext(format!("Extracting {}…", fname));
+                            let ap_work = ap.clone();
+                            let nav_done = nav_ext.clone();
+                            let dir_done = dir.clone();
+                            let st_done = st_ext.clone();
+                            let er_done = er_ext.clone();
+                            kdeconnect::run_async(
+                                move || vfs::extract_archive(&ap_work, sub),
+                                move |res| match res {
+                                    Ok(_) => {
+                                        nav_done(dir_done);
+                                        st_done(format!("Extracted {}", fname));
+                                    }
+                                    Err(e) => {
+                                        st_done("Ready".into());
+                                        er_done("Extract Failed".into(), e.to_string());
+                                    }
+                                },
+                            );
                         }),
                     );
                 }
@@ -1493,15 +1512,34 @@ fn show_item_context_popover(
                 &menu,
                 "Compress to .tar.gz",
                 None,
-                Box::new(move || match vfs::compress_entry(&cz_p, false) {
-                    Ok(out) => {
-                        nav_cz(dir_cz.clone());
-                        st_cz(format!(
-                            "Created {}",
-                            out.file_name().unwrap_or_default().to_string_lossy()
-                        ));
-                    }
-                    Err(e) => er_cz("Compress Failed".into(), e.to_string()),
+                Box::new(move || {
+                    let fname = cz_p
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string();
+                    st_cz(format!("Compressing {}…", fname));
+                    let src_work = cz_p.clone();
+                    let nav_done = nav_cz.clone();
+                    let dir_done = dir_cz.clone();
+                    let st_done = st_cz.clone();
+                    let er_done = er_cz.clone();
+                    kdeconnect::run_async(
+                        move || vfs::compress_entry(&src_work, false),
+                        move |res| match res {
+                            Ok(out) => {
+                                nav_done(dir_done);
+                                st_done(format!(
+                                    "Created {}",
+                                    out.file_name().unwrap_or_default().to_string_lossy()
+                                ));
+                            }
+                            Err(e) => {
+                                st_done("Ready".into());
+                                er_done("Compress Failed".into(), e.to_string());
+                            }
+                        },
+                    );
                 }),
             );
         }

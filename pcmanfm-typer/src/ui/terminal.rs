@@ -1,12 +1,16 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+#[cfg(not(feature = "vte-terminal"))]
 use std::process::Command;
 use std::rc::Rc;
 
 use gtk4::prelude::*;
-use gtk4::{
-    Align, Box as GtkBox, Button, Entry, Label, Orientation, ScrolledWindow, TextView,
-};
+use gtk4::{Align, Box as GtkBox, Button, Label, Orientation};
+#[cfg(not(feature = "vte-terminal"))]
+use gtk4::{Entry, ScrolledWindow, TextView};
+
+#[cfg(not(feature = "vte-terminal"))]
+use crate::kdeconnect;
 
 /// Embedded terminal drawer synced to the active file pane's working directory.
 /// When compiled with `--features vte-terminal`, swaps in a full libvte PTY.
@@ -111,7 +115,12 @@ impl TerminalDrawer {
                     buf_ref.set_text("");
                     return;
                 }
-                if let Some(arg) = trimmed.strip_prefix("cd").map(|s| s.trim()) {
+                let cd_arg = if trimmed == "cd" {
+                    Some("")
+                } else {
+                    trimmed.strip_prefix("cd ").map(str::trim)
+                };
+                if let Some(arg) = cd_arg {
                     let next = if arg.is_empty() || arg == "~" {
                         dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
                     } else if arg.starts_with('/') {
@@ -129,27 +138,35 @@ impl TerminalDrawer {
                     return;
                 }
 
-                let output = Command::new("sh")
-                    .arg("-c")
-                    .arg(trimmed)
-                    .current_dir(&cur)
-                    .output();
-                match output {
-                    Ok(out) => {
-                        let stdout = String::from_utf8_lossy(&out.stdout);
-                        let stderr = String::from_utf8_lossy(&out.stderr);
-                        if !stdout.is_empty() {
-                            append_line(&buf_ref, &stdout);
+                let cmd_owned = trimmed.to_string();
+                let buf_done = buf_ref.clone();
+                let view_done = view_ref.clone();
+                kdeconnect::run_async(
+                    move || {
+                        Command::new("sh")
+                            .arg("-c")
+                            .arg(&cmd_owned)
+                            .current_dir(&cur)
+                            .output()
+                    },
+                    move |output| {
+                        match output {
+                            Ok(out) => {
+                                let stdout = String::from_utf8_lossy(&out.stdout);
+                                let stderr = String::from_utf8_lossy(&out.stderr);
+                                if !stdout.is_empty() {
+                                    append_line(&buf_done, &stdout);
+                                }
+                                if !stderr.is_empty() {
+                                    append_line(&buf_done, &stderr);
+                                }
+                            }
+                            Err(e) => append_line(&buf_done, &format!("error: {}\n", e)),
                         }
-                        if !stderr.is_empty() {
-                            append_line(&buf_ref, &stderr);
-                        }
-                    }
-                    Err(e) => append_line(&buf_ref, &format!("error: {}\n", e)),
-                }
-
-                let mut end = buf_ref.end_iter();
-                view_ref.scroll_to_iter(&mut end, 0.0, false, 0.0, 1.0);
+                        let mut end = buf_done.end_iter();
+                        view_done.scroll_to_iter(&mut end, 0.0, false, 0.0, 1.0);
+                    },
+                );
             });
 
             Self {

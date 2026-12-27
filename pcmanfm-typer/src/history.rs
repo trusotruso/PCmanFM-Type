@@ -66,10 +66,10 @@ impl HistoryManager {
     }
 
     pub fn redo(&mut self) -> Result<Option<String>> {
-        let Some(action) = self.redo_stack.pop() else {
+        let Some(mut action) = self.redo_stack.pop() else {
             return Ok(None);
         };
-        let label = match &action {
+        let label = match &mut action {
             UndoAction::Created { path } => {
                 format!("Redo create skipped for {}", path.display())
             }
@@ -85,8 +85,9 @@ impl HistoryManager {
                 }
                 format!("Re-moved {}", from.file_name().unwrap_or_default().to_string_lossy())
             }
-            UndoAction::Trashed { original, .. } => {
-                vfs::move_to_trash(original)?;
+            UndoAction::Trashed { original, trash_path } => {
+                let new_trash = vfs::move_to_trash(original)?;
+                *trash_path = new_trash;
                 format!("Re-trashed {}", original.file_name().unwrap_or_default().to_string_lossy())
             }
         };

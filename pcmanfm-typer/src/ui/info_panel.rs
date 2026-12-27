@@ -181,6 +181,7 @@ impl InfoPanel {
         let v = Label::new(Some(val));
         v.set_halign(Align::End);
         v.set_hexpand(true);
+        v.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         v.add_css_class("typer-mono");
         row.append(&k);
         row.append(&v);

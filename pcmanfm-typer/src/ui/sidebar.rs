@@ -21,6 +21,7 @@ pub struct SidebarCallbacks {
     pub on_navigate: Rc<dyn Fn(PathBuf)>,
     pub on_open_trash: Rc<dyn Fn()>,
     pub on_drop_files: Rc<dyn Fn(Vec<PathBuf>, PathBuf, bool)>,
+    pub on_devices_updated: Rc<dyn Fn(Vec<KdeDevice>)>,
     pub on_status: Rc<dyn Fn(String)>,
     pub on_error: Rc<dyn Fn(String, String)>,
 }
@@ -131,6 +132,7 @@ impl Sidebar {
             let kde_box_init = sidebar.kde_box.clone();
             let cbs_init = callbacks.clone();
             kdeconnect::list_devices_async(move |devs| {
+                (cbs_init.on_devices_updated)(devs.clone());
                 render_kde_list(&kde_box_init, devs, cbs_init);
             });
         }
@@ -160,6 +162,7 @@ impl Sidebar {
             kdeconnect::list_devices_async(move |devs| {
                 let count = devs.len();
                 let st_cb = cbs.on_status.clone();
+                (cbs.on_devices_updated)(devs.clone());
                 render_kde_list(&box_ref, devs, cbs);
                 st_cb(format!("Found {} paired device(s)", count));
             });
@@ -509,6 +512,7 @@ fn render_kde_list(container: &GtkBox, devices: Vec<KdeDevice>, callbacks: Sideb
                     st(format!("Mounted {}", dname));
                     nav(mp);
                     kdeconnect::list_devices_async(move |devs| {
+                        (cbs_r.on_devices_updated)(devs.clone());
                         render_kde_list(&bx, devs, cbs_r);
                     });
                 }
@@ -574,6 +578,7 @@ fn render_kde_list(container: &GtkBox, devices: Vec<KdeDevice>, callbacks: Sideb
                     Ok(()) => {
                         st(format!("Unmounted {}", dname));
                         kdeconnect::list_devices_async(move |devs| {
+                            (cbs2.on_devices_updated)(devs.clone());
                             render_kde_list(&bx2, devs, cbs2);
                         });
                     }

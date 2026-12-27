@@ -177,11 +177,12 @@ pub fn open_connect_dialog(parent: &ApplicationWindow, on_connect_uri: Rc<dyn Fn
         };
 
         let mut uri = format!("{}://", scheme);
-        if user_user.is_active() {
+        let host_clean = host.trim();
+        if user_user.is_active() && !host_clean.contains('@') {
             uri.push_str(login_entry.text().trim());
             uri.push('@');
         }
-        uri.push_str(host.trim());
+        uri.push_str(host_clean);
         if def_port != used_port {
             uri.push_str(&format!(":{}", used_port));
         }

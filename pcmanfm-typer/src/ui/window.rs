@@ -93,6 +93,10 @@ fn build_menu_model() -> Menu {
 }
 
 pub fn build_main_window(app: &Application) {
+    build_main_window_with_paths(app, Vec::new());
+}
+
+pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBuf>) {
     let app_cfg = Rc::new(RefCell::new(FmAppConfig::load_from_profile()));
     let gtk_cfg = Rc::new(RefCell::new(GtkConfig::load_system()));
     let system_dark = Rc::new(RefCell::new(app_config::query_system_prefers_dark()));
@@ -281,12 +285,6 @@ pub fn build_main_window(app: &Application) {
     let create_tab_slot: Rc<RefCell<Option<Rc<dyn Fn(PathBuf)>>>> = Rc::new(RefCell::new(None));
     let toggle_hidden_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
     let cached_devices: Rc<RefCell<Vec<kdeconnect::KdeDevice>>> = Rc::new(RefCell::new(Vec::new()));
-    {
-        let cd = cached_devices.clone();
-        kdeconnect::list_devices_async(move |devs| {
-            *cd.borrow_mut() = devs;
-        });
-    }
 
     let active_tab_fn: Rc<dyn Fn() -> Rc<FmTabPage>> = {
         let t = tabs.clone();
@@ -526,6 +524,8 @@ pub fn build_main_window(app: &Application) {
                 let ip = ip_slot.clone();
                 let status_sel = status_ref.clone();
                 let err_sel = err_ref.clone();
+                let hist_sel = hist_ref.clone();
+                let rb_sel = rb_ref.clone();
                 let hist_tr = hist_ref.clone();
                 let rb_tr = rb_ref.clone();
                 let status_tr = status_ref.clone();
@@ -622,9 +622,22 @@ pub fn build_main_window(app: &Application) {
                                     });
                                     let status_t = status_sel.clone();
                                     let err_t = err_sel.clone();
+                                    let hist_info_t = hist_sel.clone();
+                                    let rb_info_t = rb_sel.clone();
+                                    let ip_t = ip.clone();
                                     let trash_cb: Rc<dyn Fn(PathBuf)> = Rc::new(move |path| {
                                         match vfs::move_to_trash(&path) {
-                                            Ok(_) => status_t("Moved to Trash".into()),
+                                            Ok(tp) => {
+                                                hist_info_t.borrow_mut().push(UndoAction::Trashed {
+                                                    original: path,
+                                                    trash_path: tp,
+                                                });
+                                                rb_info_t();
+                                                if let Some(p) = ip_t.borrow().as_ref() {
+                                                    p.show_empty();
+                                                }
+                                                status_t("Moved to Trash".into());
+                                            }
                                             Err(e) => err_t("Trash Failed".into(), e.to_string()),
                                         }
                                     });
@@ -951,6 +964,12 @@ pub fn build_main_window(app: &Application) {
             })
         },
         on_drop_files: do_drop_files.clone(),
+        on_devices_updated: {
+            let cd = cached_devices.clone();
+            Rc::new(move |devs| {
+                *cd.borrow_mut() = devs;
+            })
+        },
         on_status: set_status.clone(),
         on_error: show_error.clone(),
     };
@@ -994,8 +1013,14 @@ pub fn build_main_window(app: &Application) {
     terminal.root.set_visible(false);
     *term_slot.borrow_mut() = Some(terminal.clone());
 
-    // Create initial tab
-    create_tab_at(default_home.clone());
+    // Create initial tab(s)
+    if initial_paths.is_empty() {
+        create_tab_at(default_home.clone());
+    } else {
+        for p in initial_paths {
+            create_tab_at(p);
+        }
+    }
     rebuild_tabs_ui();
 
     let center_paned = Paned::new(Orientation::Vertical);

@@ -1,7 +1,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use chrono::{DateTime, Local};
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
@@ -669,7 +669,6 @@ pub fn format_date(secs: i64) -> String {
     let dt: DateTime<Local> = DateTime::from(
         UNIX_EPOCH + std::time::Duration::from_secs(secs.max(0) as u64),
     );
-    let _ = SystemTime::now();
     dt.format("%Y-%m-%d %H:%M").to_string()
 }
 
