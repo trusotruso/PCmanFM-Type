@@ -191,7 +191,7 @@ impl FilePane {
                     .root
                     .root()
                     .and_then(|r| r.downcast::<gtk4::Window>().ok())
-                    .and_then(|w| w.focus())
+                    .and_then(|w| gtk4::prelude::GtkWindowExt::focus(&w))
                     .map(|fw| &fw == p.root.upcast_ref::<gtk4::Widget>() || fw.is_ancestor(&p.root))
                     .unwrap_or(false);
                 if !child_has_focus {

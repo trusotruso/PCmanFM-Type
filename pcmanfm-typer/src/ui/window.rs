@@ -433,6 +433,7 @@ pub fn build_main_window(app: &Application) {
         let ct_slot = create_tab_slot.clone();
         let th_slot = toggle_hidden_slot.clone();
         let tm_slot = term_slot.clone();
+        let cd_ref = cached_devices.clone();
 
         Rc::new(move |initial_path: PathBuf| {
             let tab_num = {
@@ -472,8 +473,8 @@ pub fn build_main_window(app: &Application) {
                 let ct_cb = ct_slot.clone();
                 let th_cb = th_slot.clone();
                 let tm_cb = tm_slot.clone();
-                let devs_sel = cached_devices.clone();
-                let devs_ctx = cached_devices.clone();
+                let devs_sel = cd_ref.clone();
+                let devs_ctx = cd_ref.clone();
 
                 let ip = ip_slot.clone();
                 let status_sel = status_ref.clone();
