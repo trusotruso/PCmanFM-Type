@@ -59,21 +59,21 @@ pub fn open_connect_dialog(parent: &ApplicationWindow, on_connect_uri: Rc<dyn Fn
     let username = std::env::var("USER").unwrap_or_default();
     login_entry.set_text(&username);
 
-    let add_row = |row: i32, text: &str, widget: &impl IsA<gtk4::Widget>| {
+    fn add_grid_row(grid: &Grid, row: i32, text: &str, widget: &impl IsA<gtk4::Widget>) {
         let lbl = Label::new(Some(text));
         lbl.set_halign(Align::Start);
         lbl.add_css_class("typer-muted");
         grid.attach(&lbl, 0, row, 1, 1);
         grid.attach(widget, 1, row, 1, 1);
-    };
+    }
 
-    add_row(0, "Type:", &server_type);
-    add_row(1, "Server:", &server_host);
-    add_row(2, "Port:", &server_port);
-    add_row(3, "Path:", &server_path);
+    add_grid_row(&grid, 0, "Type:", &server_type);
+    add_grid_row(&grid, 1, "Server:", &server_host);
+    add_grid_row(&grid, 2, "Port:", &server_port);
+    add_grid_row(&grid, 3, "Path:", &server_path);
     grid.attach(&user_anonymous, 0, 4, 2, 1);
     grid.attach(&user_user, 0, 5, 2, 1);
-    add_row(6, "User name:", &login_entry);
+    add_grid_row(&grid, 6, "User name:", &login_entry);
     body.append(&grid);
 
     let btn_row = GtkBox::new(Orientation::Horizontal, 8);
