@@ -236,9 +236,9 @@ pub fn show_preferences_dialog(
     let vte_state = "Built-in fallback shell (rebuild with --features vte-terminal for VTE)";
 
     let mod_rows = [
-        ("KDE Connect (D-Bus)", "Active (org.kde.kdeconnect)"),
+        ("Phone / Device Integration", "Active (Valent ca.andyholmes.Valent + KDE Connect)"),
         ("Embedded Terminal", vte_state),
-        ("GTK Theme Engine", "Active (settings.ini + @define-color gtk.css)"),
+        ("GTK Theme Engine", "Active (settings.ini + system @define-color gtk.css)"),
         ("Config Profile", "~/.config/pcmanfm/default/pcmanfm.conf"),
     ];
     for (idx, (k, v)) in mod_rows.iter().enumerate() {

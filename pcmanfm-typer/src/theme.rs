@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::fs;
+use std::path::PathBuf;
 
 use gdk4::Display;
 use gtk4::CssProvider;
 
-use crate::app_config::GtkConfig;
+use crate::app_config::{self, GtkConfig};
 
 fn strip_css_comments(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -26,9 +27,8 @@ fn strip_css_comments(raw: &str) -> String {
     out
 }
 
-fn parse_gtk_css_colors(raw: &str) -> HashMap<String, String> {
+fn parse_gtk_css_colors(raw: &str, into: &mut HashMap<String, String>) {
     let cleaned = strip_css_comments(raw);
-    let mut map: HashMap<String, String> = HashMap::new();
     for line in cleaned.split(';') {
         let trimmed = line.trim();
         let Some(rest) = trimmed.strip_prefix("@define-color") else {
@@ -38,13 +38,16 @@ fn parse_gtk_css_colors(raw: &str) -> HashMap<String, String> {
         let Some(name) = parts.next() else { continue };
         let value = parts.collect::<Vec<_>>().join(" ");
         if !value.is_empty() {
-            map.insert(name.to_lowercase(), value);
+            into.insert(name.to_lowercase(), value);
         }
     }
+}
+
+fn resolve_color_refs(map: &mut HashMap<String, String>) {
     let snapshot = map.clone();
     for val in map.values_mut() {
         let mut cur = val.clone();
-        for _ in 0..4 {
+        for _ in 0..5 {
             if let Some(ref_name) = cur.strip_prefix('@') {
                 if let Some(next) = snapshot.get(&ref_name.trim().to_lowercase()) {
                     cur = next.clone();
@@ -55,25 +58,57 @@ fn parse_gtk_css_colors(raw: &str) -> HashMap<String, String> {
         }
         *val = cur;
     }
-    map
 }
 
-fn load_system_gtk_colors() -> HashMap<String, String> {
-    let Some(cfg_dir) = dirs::config_dir() else {
-        return HashMap::new();
-    };
-    for path in [
-        cfg_dir.join("gtk-4.0").join("gtk.css"),
-        cfg_dir.join("gtk-3.0").join("gtk.css"),
-    ] {
-        if let Ok(raw) = fs::read_to_string(path) {
-            let parsed = parse_gtk_css_colors(&raw);
-            if !parsed.is_empty() {
-                return parsed;
+fn theme_search_dirs(theme_name: &str) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(data) = dirs::data_dir() {
+        roots.push(data.join("themes").join(theme_name));
+    }
+    if let Some(home) = dirs::home_dir() {
+        roots.push(home.join(".themes").join(theme_name));
+    }
+    roots.push(PathBuf::from("/usr/local/share/themes").join(theme_name));
+    roots.push(PathBuf::from("/usr/share/themes").join(theme_name));
+    roots
+}
+
+fn load_system_gtk_colors(theme_name: &str, is_dark: bool) -> HashMap<String, String> {
+    let mut defs = HashMap::new();
+
+    // 1. Installed system theme CSS (GTK4 then GTK3, dark variant preferred when dark)
+    if !theme_name.is_empty() {
+        for base in theme_search_dirs(theme_name) {
+            for ver in ["gtk-4.0", "gtk-3.0"] {
+                let candidates = if is_dark {
+                    vec![base.join(ver).join("gtk-dark.css"), base.join(ver).join("gtk.css")]
+                } else {
+                    vec![base.join(ver).join("gtk.css")]
+                };
+                for p in candidates {
+                    if let Ok(raw) = fs::read_to_string(&p) {
+                        parse_gtk_css_colors(&raw, &mut defs);
+                        break;
+                    }
+                }
             }
         }
     }
-    HashMap::new()
+
+    // 2. User overrides in ~/.config/gtk-3.0/gtk.css and ~/.config/gtk-4.0/gtk.css
+    if let Some(cfg_dir) = dirs::config_dir() {
+        for p in [
+            cfg_dir.join("gtk-3.0").join("gtk.css"),
+            cfg_dir.join("gtk-4.0").join("gtk.css"),
+        ] {
+            if let Ok(raw) = fs::read_to_string(p) {
+                parse_gtk_css_colors(&raw, &mut defs);
+            }
+        }
+    }
+
+    resolve_color_refs(&mut defs);
+    defs
 }
 
 fn parse_rgb_tuple(raw: &str) -> Option<(u8, u8, u8)> {
@@ -125,188 +160,244 @@ fn pick_hex(defs: &HashMap<String, String>, names: &[&str]) -> Option<String> {
     None
 }
 
-/// Generates GTK4 CSS where **only background-color alpha** changes with `bg_alpha`.
-/// Reads real `@define-color` definitions from `~/.config/gtk-4.0/gtk.css` / `gtk-3.0/gtk.css`
-/// and keeps all Pango labels, icons, thumbnails, and borders at full 1.0 opacity.
-pub fn build_css(gtk_cfg: &GtkConfig, is_dark: bool, bg_alpha: f64) -> String {
+/// Generates GTK4 CSS driven by the active system GTK theme (`@theme_bg_color`,
+/// `@theme_base_color`, `@theme_selected_bg_color`, user/theme `gtk.css` `@define-color`,
+/// and XDG Desktop Portal accent-color) while only lowering background alpha.
+pub fn build_css(gtk_cfg: &GtkConfig, is_dark: bool, bg_alpha: f64, live_theme_name: &str) -> String {
     let alpha = bg_alpha.clamp(0.25, 1.0);
     let chrome_alpha = (alpha + 0.04).min(1.0);
-    let sidebar_alpha = (alpha - 0.04).max(0.18);
+    let sidebar_alpha = (alpha - 0.03).max(0.20);
     let term_alpha = (alpha + 0.08).min(0.96);
-    let defs = load_system_gtk_colors();
 
-    let (def_base, def_surface, def_sidebar, def_chrome, term_rgb, def_fg, def_muted, border, hover) =
-        if is_dark {
-            (
-                "26, 30, 37",
-                "31, 36, 44",
-                "22, 26, 32",
-                "19, 23, 28",
-                "13, 16, 21",
-                "#e7ecf3",
-                "#98a3b3",
-                "rgba(231, 236, 243, 0.13)",
-                "rgba(231, 236, 243, 0.07)",
-            )
-        } else {
-            (
-                "245, 246, 248",
-                "255, 255, 255",
-                "238, 240, 244",
-                "232, 235, 240",
-                "20, 24, 30",
-                "#181c23",
-                "#566070",
-                "rgba(24, 28, 35, 0.14)",
-                "rgba(24, 28, 35, 0.06)",
-            )
-        };
+    let effective_theme = if !gtk_cfg.theme_name.is_empty() {
+        gtk_cfg.theme_name.as_str()
+    } else {
+        live_theme_name
+    };
+    let defs = load_system_gtk_colors(effective_theme, is_dark);
 
-    let base_rgb = pick_rgb(&defs, &["window_bg_color", "theme_bg_color"])
-        .unwrap_or_else(|| def_base.to_string());
-    let surface_rgb = pick_rgb(&defs, &["view_bg_color", "theme_base_color", "card_bg_color"])
-        .unwrap_or_else(|| def_surface.to_string());
-    let chrome_rgb = pick_rgb(&defs, &["headerbar_bg_color", "window_bg_color", "theme_bg_color"])
-        .unwrap_or_else(|| def_chrome.to_string());
-    let sidebar_rgb = pick_rgb(&defs, &["sidebar_bg_color", "secondary_sidebar_bg_color"])
-        .unwrap_or_else(|| {
-            if defs.contains_key("headerbar_bg_color") {
-                chrome_rgb.clone()
-            } else {
-                def_sidebar.to_string()
-            }
-        });
-    let fg = pick_hex(
+    let base_rgb = pick_rgb(&defs, &["window_bg_color", "theme_bg_color"]);
+    let surface_rgb = pick_rgb(&defs, &["view_bg_color", "theme_base_color", "card_bg_color"]);
+    let chrome_rgb = pick_rgb(&defs, &["headerbar_bg_color", "window_bg_color", "theme_bg_color"]);
+    let sidebar_rgb = pick_rgb(
         &defs,
-        &["window_fg_color", "view_fg_color", "theme_fg_color", "theme_text_color"],
+        &["sidebar_bg_color", "secondary_sidebar_bg_color", "view_bg_color", "theme_base_color"],
+    );
+
+    let accent = pick_hex(
+        &defs,
+        &["accent_bg_color", "accent_color", "theme_selected_bg_color"],
     )
-    .unwrap_or_else(|| def_fg.to_string());
-    let fg_muted = pick_hex(&defs, &["insensitive_fg_color", "dim_label_color"])
-        .unwrap_or_else(|| def_muted.to_string());
-    let accent = pick_hex(&defs, &["accent_bg_color", "accent_color", "theme_selected_bg_color"])
-        .unwrap_or_else(|| gtk_cfg.accent_hex.clone());
+    .or_else(|| {
+        if !gtk_cfg.accent_hex.is_empty() {
+            Some(gtk_cfg.accent_hex.clone())
+        } else {
+            None
+        }
+    })
+    .or_else(app_config::query_system_accent_hex)
+    .unwrap_or_else(|| "@theme_selected_bg_color".to_string());
 
-    let row_pad = if gtk_cfg.compact_density { 2 } else { 5 };
-    let font_family = gtk_cfg.font_name.replace('"', "");
+    let win_bg = base_rgb
+        .as_ref()
+        .map(|rgb| format!("rgba({}, {:.3})", rgb, alpha))
+        .unwrap_or_else(|| format!("alpha(@theme_bg_color, {:.3})", alpha));
 
-    format!(
-        r#"
+    let view_bg = surface_rgb
+        .as_ref()
+        .map(|rgb| format!("rgba({}, {:.3})", rgb, alpha))
+        .unwrap_or_else(|| format!("alpha(@theme_base_color, {:.3})", alpha));
+
+    let chrome_bg = chrome_rgb
+        .as_ref()
+        .map(|rgb| format!("rgba({}, {:.3})", rgb, chrome_alpha))
+        .unwrap_or_else(|| format!("alpha(@theme_bg_color, {:.3})", chrome_alpha));
+
+    let side_bg = sidebar_rgb
+        .as_ref()
+        .map(|rgb| format!("rgba({}, {:.3})", rgb, sidebar_alpha))
+        .unwrap_or_else(|| format!("alpha(@theme_base_color, {:.3})", sidebar_alpha));
+
+    let jump_bg = surface_rgb
+        .as_ref()
+        .map(|rgb| format!("rgba({}, 0.96)", rgb))
+        .unwrap_or_else(|| "alpha(@theme_base_color, 0.96)".to_string());
+
+    let row_pad = if gtk_cfg.compact_density { 2 } else { 3 };
+
+    let font_rule = if !gtk_cfg.font_name.is_empty() && gtk_cfg.font_size_px > 0 {
+        let fam = gtk_cfg.font_name.replace('"', "");
+        format!("    font-family: \"{}\", sans-serif;\n    font-size: {}px;\n", fam, gtk_cfg.font_size_px)
+    } else {
+        String::new()
+    };
+
+    let bg_rules = if alpha < 0.995 {
+        format!(
+            r#"
 window.typer-window {{
-    background-color: rgba({base_rgb}, {alpha:.3});
-    color: {fg};
-    font-family: "{font_family}", system-ui, sans-serif;
-    font-size: {font_size}px;
-}}
+    background-color: {win_bg};
+{font_rule}}}
 
 .typer-chrome {{
-    background-color: rgba({chrome_rgb}, {chrome_alpha:.3});
-    border-bottom: 1px solid {border};
-    color: {fg};
+    background-color: {chrome_bg};
+    border-bottom: 1px solid @borders;
 }}
 
 .typer-sidebar {{
-    background-color: rgba({sidebar_rgb}, {sidebar_alpha:.3});
-    border-right: 1px solid {border};
-    color: {fg};
+    background-color: {side_bg};
+    border-right: 1px solid @borders;
 }}
 
 .typer-info-panel {{
-    background-color: rgba({sidebar_rgb}, {sidebar_alpha:.3});
-    border-left: 1px solid {border};
-    color: {fg};
+    background-color: {side_bg};
+    border-left: 1px solid @borders;
 }}
 
 .typer-surface {{
-    background-color: rgba({surface_rgb}, {alpha:.3});
-    color: {fg};
-}}
-
-.typer-terminal {{
-    background-color: rgba({term_rgb}, {term_alpha:.3});
-    border-top: 1px solid {border};
-    color: #dce4ee;
-    font-family: "IBM Plex Mono", monospace;
-    font-size: 12px;
+    background-color: {view_bg};
 }}
 
 .typer-statusbar {{
-    background-color: rgba({chrome_rgb}, {chrome_alpha:.3});
-    border-top: 1px solid {border};
-    color: {fg_muted};
+    background-color: {chrome_bg};
+    border-top: 1px solid @borders;
     font-size: 11px;
 }}
+"#,
+            win_bg = win_bg,
+            chrome_bg = chrome_bg,
+            side_bg = side_bg,
+            view_bg = view_bg,
+            font_rule = font_rule,
+        )
+    } else {
+        format!(
+            r#"
+window.typer-window {{
+{font_rule}}}
 
-.typer-breadcrumb-active {{
+.typer-chrome {{
+    border-bottom: 1px solid @borders;
+}}
+
+.typer-sidebar {{
+    background-color: @theme_base_color;
+    border-right: 1px solid @borders;
+}}
+
+.typer-info-panel {{
+    background-color: @theme_base_color;
+    border-left: 1px solid @borders;
+}}
+
+.typer-surface {{
+    background-color: @theme_base_color;
+}}
+
+.typer-statusbar {{
+    border-top: 1px solid @borders;
+    font-size: 11px;
+}}
+"#,
+            font_rule = font_rule,
+        )
+    };
+
+    format!(
+        r#"
+{bg_rules}
+
+.typer-menubar {{
+    border-bottom: 1px solid @borders;
+}}
+
+.typer-tabbar {{
+    border-bottom: 1px solid @borders;
+}}
+
+.typer-tab-active {{
+    background-color: alpha({accent}, 0.16);
     border-bottom: 2px solid {accent};
 }}
 
+.typer-col-header {{
+    border-bottom: 1px solid @borders;
+    font-size: 11.5px;
+    font-weight: 600;
+}}
+
+.typer-terminal {{
+    background-color: rgba(15, 18, 24, {term_alpha:.3});
+    border-top: 1px solid @borders;
+    color: #dce4ee;
+    font-family: monospace;
+    font-size: 12px;
+}}
+
+.typer-breadcrumb-active {{
+    border-bottom: 1px solid alpha({accent}, 0.65);
+}}
+
 .typer-row {{
-    padding: {row_pad}px 8px;
-    border-radius: 4px;
+    padding: {row_pad}px 6px;
+    border-radius: 3px;
 }}
 
 .typer-row:hover {{
-    background-color: {hover};
+    background-color: alpha(@theme_fg_color, 0.06);
 }}
 
 .typer-row:selected,
 .typer-row-selected {{
-    background-color: alpha({accent}, 0.22);
-    color: {fg};
+    background-color: alpha({accent}, 0.24);
 }}
 
 .typer-jump-badge {{
-    background-color: rgba({surface_rgb}, 0.96);
+    background-color: {jump_bg};
     border: 1px solid {accent};
-    border-radius: 6px;
+    border-radius: 4px;
     padding: 4px 10px;
-    color: {fg};
-    font-family: "IBM Plex Mono", monospace;
+    font-family: monospace;
     font-size: 11.5px;
 }}
 
 .typer-muted {{
-    color: {fg_muted};
+    opacity: 0.72;
 }}
 
 .typer-mono {{
-    font-family: "IBM Plex Mono", monospace;
+    font-family: monospace;
     font-variant-numeric: tabular-nums;
 }}
 
-/* Explicitly keep text and icons crisp regardless of window surface alpha */
+/* Keep text and icons crisp when background alpha is lowered */
 .typer-window label,
 .typer-window image {{
     opacity: 1.0;
 }}
+.typer-window .typer-muted {{
+    opacity: 0.72;
+}}
 "#,
-        base_rgb = base_rgb,
-        surface_rgb = surface_rgb,
-        sidebar_rgb = sidebar_rgb,
-        chrome_rgb = chrome_rgb,
-        term_rgb = term_rgb,
-        alpha = alpha,
-        chrome_alpha = chrome_alpha,
-        sidebar_alpha = sidebar_alpha,
-        term_alpha = term_alpha,
-        fg = fg,
-        fg_muted = fg_muted,
-        border = border,
-        hover = hover,
+        bg_rules = bg_rules,
         accent = accent,
-        font_family = font_family,
-        font_size = gtk_cfg.font_size_px,
+        term_alpha = term_alpha,
         row_pad = row_pad,
+        jump_bg = jump_bg,
     )
 }
 
 pub fn apply_theme(provider: &CssProvider, gtk_cfg: &GtkConfig, is_dark: bool, bg_alpha: f64) {
-    let css = build_css(gtk_cfg, is_dark, bg_alpha);
-    provider.load_from_string(&css);
-
+    let mut live_theme_name = String::new();
     if let Some(settings) = gtk4::Settings::default() {
         settings.set_gtk_application_prefer_dark_theme(is_dark);
         settings.set_gtk_enable_animations(gtk_cfg.enable_animations);
+        if !gtk_cfg.theme_name.is_empty() {
+            settings.set_gtk_theme_name(Some(&gtk_cfg.theme_name));
+        }
+        if let Some(tn) = settings.gtk_theme_name() {
+            live_theme_name = tn.to_string();
+        }
         if !gtk_cfg.icon_theme_name.is_empty() {
             settings.set_gtk_icon_theme_name(Some(&gtk_cfg.icon_theme_name));
         }
@@ -314,6 +405,9 @@ pub fn apply_theme(provider: &CssProvider, gtk_cfg: &GtkConfig, is_dark: bool, b
             settings.set_gtk_cursor_theme_name(Some(&gtk_cfg.cursor_theme_name));
         }
     }
+
+    let css = build_css(gtk_cfg, is_dark, bg_alpha, &live_theme_name);
+    provider.load_from_string(&css);
 }
 
 pub fn install_provider(provider: &CssProvider) {

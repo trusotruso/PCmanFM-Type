@@ -132,7 +132,7 @@ impl InfoPanel {
         if !entry.is_dir {
             let reachable: Vec<&KdeDevice> = devices.iter().filter(|d| d.reachable).collect();
             if !reachable.is_empty() {
-                let hdr = Label::new(Some("Send via KDE Connect"));
+                let hdr = Label::new(Some("Send to Device"));
                 hdr.set_halign(Align::Start);
                 hdr.add_css_class("typer-muted");
                 hdr.set_margin_top(6);
@@ -141,12 +141,11 @@ impl InfoPanel {
                 for dev in reachable {
                     let btn = Button::with_label(&dev.name);
                     btn.add_css_class("flat");
-                    let dev_id = dev.id.clone();
-                    let dev_name = dev.name.clone();
+                    let dev_clone = (*dev).clone();
                     let path = entry.path.clone();
                     let status = on_status.clone();
-                    btn.connect_clicked(move |_| match kdeconnect::share_file(&dev_id, &path) {
-                        Ok(()) => status(format!("Sent to {}", dev_name)),
+                    btn.connect_clicked(move |_| match kdeconnect::share_file(&dev_clone, &path) {
+                        Ok(()) => status(format!("Sent to {}", dev_clone.name)),
                         Err(e) => status(format!("Send failed: {}", e)),
                     });
                     self.body.append(&btn);

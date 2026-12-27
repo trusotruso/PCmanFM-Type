@@ -339,8 +339,8 @@ impl Default for FmAppConfig {
             pathbar_mode_buttons: true,
             tb: FmToolbarConfig::default(),
             desktop_section: FmDesktopConfig::default(),
-            show_info_panel: true,
-            bg_alpha: 0.88,
+            show_info_panel: false,
+            bg_alpha: 0.90,
             theme_mode: ThemeMode::System,
         }
     }
@@ -656,31 +656,25 @@ impl Default for GtkConfig {
     fn default() -> Self {
         Self {
             source_path: None,
-            theme_name: "Adwaita".to_string(),
+            theme_name: String::new(),
             prefer_dark_theme: None,
-            font_name: "system-ui".to_string(),
-            font_size_px: 13,
-            icon_theme_name: "Papirus".to_string(),
-            cursor_theme_name: "default".to_string(),
+            font_name: String::new(),
+            font_size_px: 0,
+            icon_theme_name: String::new(),
+            cursor_theme_name: String::new(),
             enable_animations: true,
             toolbar_style: ToolbarStyle::Icons,
             compact_density: false,
-            accent_hex: "#3584e4".to_string(),
+            accent_hex: String::new(),
             raw_ini: default_gtk_ini().to_string(),
         }
     }
 }
 
 pub fn default_gtk_ini() -> &'static str {
-    "[Settings]\n\
-gtk-theme-name=Adwaita\n\
-gtk-application-prefer-dark-theme=auto\n\
-gtk-font-name=system-ui 13\n\
-gtk-icon-theme-name=Papirus\n\
-gtk-cursor-theme-name=Bibata-Modern-Classic\n\
-gtk-enable-animations=true\n\
-gtk-toolbar-style=GTK_TOOLBAR_ICONS\n\
-gtk-xft-antialias=1\n"
+    "# Reads system GTK settings by default; add [Settings] overrides below.\n\
+# [Settings]\n\
+# gtk-application-prefer-dark-theme=true\n"
 }
 
 impl GtkConfig {
@@ -715,10 +709,7 @@ impl GtkConfig {
         let sections = parse_ini_sections(raw);
         let kv = sections.get("settings").cloned().unwrap_or_default();
 
-        let theme_name = kv
-            .get("gtk-theme-name")
-            .cloned()
-            .unwrap_or_else(|| "Adwaita".to_string());
+        let theme_name = kv.get("gtk-theme-name").cloned().unwrap_or_default();
 
         let prefer_dark_theme = match kv
             .get("gtk-application-prefer-dark-theme")
@@ -736,11 +727,10 @@ impl GtkConfig {
             }
         };
 
-        let font_spec = kv
-            .get("gtk-font-name")
-            .cloned()
-            .unwrap_or_else(|| "system-ui 13".to_string());
-        let (font_name, font_size_px) = parse_font_spec(&font_spec);
+        let (font_name, font_size_px) = match kv.get("gtk-font-name") {
+            Some(spec) if !spec.trim().is_empty() => parse_font_spec(spec),
+            _ => (String::new(), 0),
+        };
 
         let enable_animations = !matches!(
             kv.get("gtk-enable-animations")
@@ -768,7 +758,14 @@ impl GtkConfig {
         let accent_hex = kv
             .get("gtk-accent-color")
             .cloned()
-            .unwrap_or_else(|| accent_for_theme(&theme_name).to_string());
+            .or_else(|| {
+                if theme_name.is_empty() {
+                    None
+                } else {
+                    accent_for_theme_opt(&theme_name).map(|s| s.to_string())
+                }
+            })
+            .unwrap_or_default();
 
         Self {
             source_path: None,
@@ -776,14 +773,8 @@ impl GtkConfig {
             prefer_dark_theme,
             font_name,
             font_size_px,
-            icon_theme_name: kv
-                .get("gtk-icon-theme-name")
-                .cloned()
-                .unwrap_or_else(|| "Papirus".to_string()),
-            cursor_theme_name: kv
-                .get("gtk-cursor-theme-name")
-                .cloned()
-                .unwrap_or_else(|| "default".to_string()),
+            icon_theme_name: kv.get("gtk-icon-theme-name").cloned().unwrap_or_default(),
+            cursor_theme_name: kv.get("gtk-cursor-theme-name").cloned().unwrap_or_default(),
             enable_animations,
             toolbar_style,
             compact_density,
@@ -838,8 +829,8 @@ fn b_to_i(b: bool) -> u8 {
 fn parse_font_spec(spec: &str) -> (String, u8) {
     let parts: Vec<&str> = spec.split_whitespace().collect();
     if parts.len() >= 2 {
-        if let Ok(size) = parts[parts.len() - 1].parse::<f32>() {
-            let clamped = size.round().clamp(10.0, 18.0) as u8;
+        if let Ok(pt_size) = parts[parts.len() - 1].parse::<f32>() {
+            let px_size = (pt_size * 96.0 / 72.0).round().clamp(11.0, 22.0) as u8;
             let name = parts[..parts.len() - 1].join(" ");
             return (
                 if name.is_empty() {
@@ -847,30 +838,34 @@ fn parse_font_spec(spec: &str) -> (String, u8) {
                 } else {
                     name
                 },
-                clamped,
+                px_size,
             );
         }
     }
     (spec.trim().to_string(), 13)
 }
 
-fn accent_for_theme(name: &str) -> &'static str {
+fn accent_for_theme_opt(name: &str) -> Option<&'static str> {
     let low = name.to_lowercase();
     if low.contains("breeze") {
-        "#3daee9"
+        Some("#3daee9")
     } else if low.contains("nord") {
-        "#5e81ac"
+        Some("#5e81ac")
     } else if low.contains("gruvbox") {
-        "#d79921"
+        Some("#d79921")
     } else if low.contains("catppuccin") {
-        "#89b4fa"
+        Some("#89b4fa")
     } else if low.contains("yaru") || low.contains("mint") {
-        "#e95420"
+        Some("#e95420")
     } else if low.contains("dracula") {
-        "#bd93f9"
+        Some("#bd93f9")
     } else {
-        "#3584e4"
+        None
     }
+}
+
+fn accent_for_theme(name: &str) -> &'static str {
+    accent_for_theme_opt(name).unwrap_or("#3584e4")
 }
 
 pub fn query_system_prefers_dark() -> bool {
@@ -893,4 +888,39 @@ pub fn query_system_prefers_dark() -> bool {
     std::env::var("GTK_THEME")
         .map(|t| t.to_lowercase().contains("dark"))
         .unwrap_or(false)
+}
+
+pub fn query_system_accent_hex() -> Option<String> {
+    let conn = zbus::blocking::Connection::session().ok()?;
+    let msg = conn
+        .call_method(
+            Some("org.freedesktop.portal.Desktop"),
+            "/org/freedesktop/portal/desktop",
+            Some("org.freedesktop.portal.Settings"),
+            "ReadOne",
+            &("org.freedesktop.appearance", "accent-color"),
+        )
+        .ok()?;
+    let variant = msg.body().deserialize::<zbus::zvariant::OwnedValue>().ok()?;
+    let val: &zbus::zvariant::Value<'_> = &variant;
+    if let zbus::zvariant::Value::Structure(s) = val {
+        let fields = s.fields();
+        if fields.len() == 3 {
+            let (
+                zbus::zvariant::Value::F64(r),
+                zbus::zvariant::Value::F64(g),
+                zbus::zvariant::Value::F64(b),
+            ) = (&fields[0], &fields[1], &fields[2])
+            else {
+                return None;
+            };
+            if (0.0..=1.0).contains(r) && (0.0..=1.0).contains(g) && (0.0..=1.0).contains(b) {
+                let ru = (r * 255.0).round() as u8;
+                let gu = (g * 255.0).round() as u8;
+                let bu = (b * 255.0).round() as u8;
+                return Some(format!("#{:02x}{:02x}{:02x}", ru, gu, bu));
+            }
+        }
+    }
+    None
 }

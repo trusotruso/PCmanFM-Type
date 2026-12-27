@@ -29,7 +29,11 @@ pub struct FmTabPage {
 }
 
 impl FmTabPage {
-    pub fn new(left: Rc<FilePane>, right: Rc<FilePane>) -> Rc<Self> {
+    pub fn new(
+        left: Rc<FilePane>,
+        right: Rc<FilePane>,
+        active_is_left: Rc<RefCell<bool>>,
+    ) -> Rc<Self> {
         let paned = Paned::new(Orientation::Horizontal);
         paned.set_vexpand(true);
         paned.set_hexpand(true);
@@ -40,7 +44,7 @@ impl FmTabPage {
             left,
             right,
             split_view: Rc::new(RefCell::new(false)),
-            active_is_left: Rc::new(RefCell::new(true)),
+            active_is_left,
             status_text: RefCell::new([String::new(), String::new(), String::new()]),
             own_config: RefCell::new(false),
         })

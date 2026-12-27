@@ -1,9 +1,20 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
+use std::time::Duration;
 
+use gio::prelude::*;
 use zbus::blocking::Connection;
+use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
 use crate::error::{Result, TypeRError};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceBackend {
+    KdeConnect,
+    Valent,
+}
 
 #[derive(Debug, Clone)]
 pub struct KdeDevice {
@@ -15,26 +26,184 @@ pub struct KdeDevice {
     pub battery: Option<i32>,
     pub charging: bool,
     pub mount_point: Option<PathBuf>,
+    pub backend: DeviceBackend,
+    pub object_path: String,
 }
 
-const SERVICE: &str = "org.kde.kdeconnect";
-const ROOT_PATH: &str = "/modules/kdeconnect";
+const KDE_SERVICE: &str = "org.kde.kdeconnect";
+const KDE_ROOT_PATH: &str = "/modules/kdeconnect";
 
-/// Queries paired devices over session D-Bus (`org.kde.kdeconnect`).
-/// Gracefully falls back to `kdeconnect-cli` if D-Bus introspection differs.
+const VALENT_SERVICE: &str = "ca.andyholmes.Valent";
+const VALENT_ROOT_PATH: &str = "/ca/andyholmes/Valent";
+
+/// Queries paired/connected devices from Valent (`ca.andyholmes.Valent`) and
+/// KDE Connect (`org.kde.kdeconnect`), falling back to `kdeconnect-cli`.
 pub fn list_devices() -> Vec<KdeDevice> {
-    if let Ok(devs) = list_devices_dbus() {
-        return devs;
+    let mut devices = Vec::new();
+
+    if let Ok(valent_devs) = list_valent_devices_dbus() {
+        devices.extend(valent_devs);
     }
-    list_devices_cli().unwrap_or_default()
+
+    if let Ok(kde_devs) = list_kde_devices_dbus() {
+        for d in kde_devs {
+            if !devices.iter().any(|existing| existing.id == d.id) {
+                devices.push(d);
+            }
+        }
+    } else if devices.is_empty() {
+        if let Ok(cli_devs) = list_devices_cli() {
+            devices.extend(cli_devs);
+        }
+    }
+
+    devices
 }
 
-fn list_devices_dbus() -> Result<Vec<KdeDevice>> {
+/// Queries `ca.andyholmes.Valent` via `org.freedesktop.DBus.ObjectManager.GetManagedObjects`
+/// at `/ca/andyholmes/Valent` and maps active GVfs SFTP mounts.
+fn list_valent_devices_dbus() -> Result<Vec<KdeDevice>> {
     let conn = Connection::session().map_err(|e| TypeRError::KdeConnect(e.to_string()))?;
     let reply = conn
         .call_method(
-            Some(SERVICE),
-            ROOT_PATH,
+            Some(VALENT_SERVICE),
+            VALENT_ROOT_PATH,
+            Some("org.freedesktop.DBus.ObjectManager"),
+            "GetManagedObjects",
+            &(),
+        )
+        .map_err(|e| TypeRError::KdeConnect(e.to_string()))?;
+
+    let managed: HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>> = reply
+        .body()
+        .deserialize()
+        .map_err(|e| TypeRError::KdeConnect(e.to_string()))?;
+
+    let gvfs_mounts = find_valent_sftp_mounts();
+    let mut devices = Vec::new();
+
+    for (obj_path, ifaces) in managed {
+        let Some(props) = ifaces.get("ca.andyholmes.Valent.Device") else {
+            continue;
+        };
+
+        let obj_str = obj_path.as_str().to_string();
+        let id = props
+            .get("Id")
+            .and_then(val_as_string)
+            .unwrap_or_else(|| {
+                obj_str
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&obj_str)
+                    .to_string()
+            });
+        let name = props
+            .get("Name")
+            .and_then(val_as_string)
+            .unwrap_or_else(|| id.clone());
+        let icon_name = props
+            .get("IconName")
+            .and_then(val_as_string)
+            .unwrap_or_default()
+            .to_lowercase();
+        let state = props.get("State").and_then(val_as_u32).unwrap_or(0);
+
+        // ValentDeviceState bitflags: 1 = CONNECTED, 2 = PAIRED
+        let reachable = (state & 1) != 0;
+        let paired = (state & 2) != 0;
+        if !paired && !reachable {
+            continue;
+        }
+
+        let device_type = if icon_name.contains("tablet") {
+            "tablet"
+        } else if icon_name.contains("computer") || icon_name.contains("laptop") {
+            "laptop"
+        } else {
+            "phone"
+        }
+        .to_string();
+
+        let (battery, charging) = read_valent_battery(&conn, &obj_str);
+        let mount_point = match_gvfs_mount(&gvfs_mounts, &name, &id);
+
+        devices.push(KdeDevice {
+            id,
+            name,
+            device_type,
+            reachable,
+            paired,
+            battery,
+            charging,
+            mount_point,
+            backend: DeviceBackend::Valent,
+            object_path: obj_str,
+        });
+    }
+
+    devices.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    Ok(devices)
+}
+
+fn read_valent_battery(conn: &Connection, obj_path: &str) -> (Option<i32>, bool) {
+    let Ok(reply) = conn.call_method(
+        Some(VALENT_SERVICE),
+        obj_path,
+        Some("org.gtk.Actions"),
+        "Describe",
+        &("battery.state",),
+    ) else {
+        return (None, false);
+    };
+
+    let Ok((_, _, states)) = reply
+        .body()
+        .deserialize::<(bool, zbus::zvariant::OwnedSignature, Vec<OwnedValue>)>()
+    else {
+        return (None, false);
+    };
+
+    let Some(first) = states.first() else {
+        return (None, false);
+    };
+
+    let first_val: &Value<'_> = first;
+    if let Value::Dict(dict) = first_val {
+        let mut pct: Option<i32> = None;
+        let mut chg = false;
+        for (k, v) in dict.iter() {
+            let Value::Str(key) = k else { continue };
+            match key.as_str() {
+                "percentage" => {
+                    pct = match v {
+                        Value::F64(f) => Some(f.round() as i32),
+                        Value::I32(i) => Some(*i),
+                        Value::U32(u) => Some(*u as i32),
+                        Value::I64(i) => Some(*i as i32),
+                        _ => None,
+                    };
+                }
+                "charging" => {
+                    if let Value::Bool(b) = v {
+                        chg = *b;
+                    }
+                }
+                _ => {}
+            }
+        }
+        return (pct, chg);
+    }
+
+    (None, false)
+}
+
+fn list_kde_devices_dbus() -> Result<Vec<KdeDevice>> {
+    let conn = Connection::session().map_err(|e| TypeRError::KdeConnect(e.to_string()))?;
+    let reply = conn
+        .call_method(
+            Some(KDE_SERVICE),
+            KDE_ROOT_PATH,
             Some("org.kde.kdeconnect.daemon"),
             "devices",
             &(false, true), // onlyReachable = false, onlyPaired = true
@@ -48,7 +217,7 @@ fn list_devices_dbus() -> Result<Vec<KdeDevice>> {
 
     let mut devices = Vec::with_capacity(ids.len());
     for id in ids {
-        let dev_path = format!("{}/devices/{}", ROOT_PATH, id);
+        let dev_path = format!("{}/devices/{}", KDE_ROOT_PATH, id);
         let name = get_string_prop(&conn, &dev_path, "org.kde.kdeconnect.device", "name")
             .unwrap_or_else(|| id.clone());
         let device_type =
@@ -67,7 +236,7 @@ fn list_devices_dbus() -> Result<Vec<KdeDevice>> {
                 .unwrap_or(false);
 
         let sftp_path = format!("{}/sftp", dev_path);
-        let mount_point = call_mount_point(&conn, &sftp_path);
+        let mount_point = call_kde_mount_point(&conn, &sftp_path);
 
         devices.push(KdeDevice {
             id,
@@ -78,6 +247,8 @@ fn list_devices_dbus() -> Result<Vec<KdeDevice>> {
             battery,
             charging,
             mount_point,
+            backend: DeviceBackend::KdeConnect,
+            object_path: dev_path,
         });
     }
     Ok(devices)
@@ -91,7 +262,6 @@ fn list_devices_cli() -> Result<Vec<KdeDevice>> {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let mut devices = Vec::new();
     for line in stdout.lines() {
-        // Format: "- Pixel 9 Pro: 1a2b3c4d (paired and reachable)"
         let trimmed = line.trim_start_matches('-').trim();
         let Some((name, rest)) = trimmed.split_once(':') else {
             continue;
@@ -103,6 +273,7 @@ fn list_devices_cli() -> Result<Vec<KdeDevice>> {
         }
         let reachable = rest.contains("reachable");
         let paired = rest.contains("paired");
+        let object_path = format!("{}/devices/{}", KDE_ROOT_PATH, id);
         devices.push(KdeDevice {
             id,
             name: name.trim().to_string(),
@@ -112,128 +283,267 @@ fn list_devices_cli() -> Result<Vec<KdeDevice>> {
             battery: None,
             charging: false,
             mount_point: None,
+            backend: DeviceBackend::KdeConnect,
+            object_path,
         });
     }
     Ok(devices)
 }
 
-pub fn ping_device(device_id: &str) -> Result<()> {
-    if let Ok(conn) = Connection::session() {
-        let ping_path = format!("{}/devices/{}/ping", ROOT_PATH, device_id);
-        let res = conn.call_method(
-            Some(SERVICE),
-            ping_path.as_str(),
-            Some("org.kde.kdeconnect.device.ping"),
-            "sendPing",
-            &("Ping from PCmanFM-TypeR",),
-        );
-        if res.is_ok() {
-            return Ok(());
+pub fn ping_device(dev: &KdeDevice) -> Result<()> {
+    match dev.backend {
+        DeviceBackend::Valent => {
+            activate_valent_action(&dev.object_path, "ping.ping", Vec::new())
+        }
+        DeviceBackend::KdeConnect => {
+            if let Ok(conn) = Connection::session() {
+                let ping_path = format!("{}/ping", dev.object_path);
+                let res = conn.call_method(
+                    Some(KDE_SERVICE),
+                    ping_path.as_str(),
+                    Some("org.kde.kdeconnect.device.ping"),
+                    "sendPing",
+                    &("Ping from PCmanFM-TypeR",),
+                );
+                if res.is_ok() {
+                    return Ok(());
+                }
+            }
+            Command::new("kdeconnect-cli")
+                .args(["-d", &dev.id, "--ping-msg", "Ping from PCmanFM-TypeR"])
+                .status()
+                .map_err(|e| TypeRError::KdeConnect(e.to_string()))?;
+            Ok(())
         }
     }
-    Command::new("kdeconnect-cli")
-        .args(["-d", device_id, "--ping-msg", "Ping from PCmanFM-TypeR"])
-        .status()
-        .map_err(|e| TypeRError::KdeConnect(e.to_string()))?;
-    Ok(())
 }
 
-pub fn mount_sftp(device_id: &str) -> Result<PathBuf> {
-    let conn = Connection::session().map_err(|e| TypeRError::KdeConnect(e.to_string()))?;
-    let sftp_path = format!("{}/devices/{}/sftp", ROOT_PATH, device_id);
-    let _ = conn.call_method(
-        Some(SERVICE),
-        sftp_path.as_str(),
-        Some("org.kde.kdeconnect.device.sftp"),
-        "mountAndWait",
-        &(),
-    );
-    call_mount_point(&conn, &sftp_path)
-        .ok_or_else(|| TypeRError::KdeConnect("SFTP mount point unavailable".into()))
+pub fn mount_sftp(dev: &KdeDevice) -> Result<PathBuf> {
+    match dev.backend {
+        DeviceBackend::Valent => {
+            if let Some(existing) = match_gvfs_mount(&find_valent_sftp_mounts(), &dev.name, &dev.id) {
+                return Ok(existing);
+            }
+            activate_valent_action(&dev.object_path, "sftp.browse", Vec::new())?;
+            for _ in 0..10 {
+                thread::sleep(Duration::from_millis(220));
+                let mounts = find_valent_sftp_mounts();
+                if let Some(mp) = match_gvfs_mount(&mounts, &dev.name, &dev.id) {
+                    return Ok(mp);
+                }
+            }
+            Err(TypeRError::KdeConnect(
+                "Requested Valent SFTP mount; unlock device or check GVfs permissions".into(),
+            ))
+        }
+        DeviceBackend::KdeConnect => {
+            let conn =
+                Connection::session().map_err(|e| TypeRError::KdeConnect(e.to_string()))?;
+            let sftp_path = format!("{}/sftp", dev.object_path);
+            let _ = conn.call_method(
+                Some(KDE_SERVICE),
+                sftp_path.as_str(),
+                Some("org.kde.kdeconnect.device.sftp"),
+                "mountAndWait",
+                &(),
+            );
+            call_kde_mount_point(&conn, &sftp_path)
+                .ok_or_else(|| TypeRError::KdeConnect("SFTP mount point unavailable".into()))
+        }
+    }
 }
 
-pub fn unmount_sftp(device_id: &str) -> Result<()> {
+pub fn unmount_sftp(dev: &KdeDevice) -> Result<()> {
+    match dev.backend {
+        DeviceBackend::Valent => {
+            activate_valent_action(&dev.object_path, "sftp.unmount", Vec::new())
+        }
+        DeviceBackend::KdeConnect => {
+            let conn =
+                Connection::session().map_err(|e| TypeRError::KdeConnect(e.to_string()))?;
+            let sftp_path = format!("{}/sftp", dev.object_path);
+            conn.call_method(
+                Some(KDE_SERVICE),
+                sftp_path.as_str(),
+                Some("org.kde.kdeconnect.device.sftp"),
+                "unmount",
+                &(),
+            )
+            .map_err(|e| TypeRError::KdeConnect(e.to_string()))?;
+            Ok(())
+        }
+    }
+}
+
+pub fn share_file(dev: &KdeDevice, file_path: &Path) -> Result<()> {
+    let uri = gio::File::for_path(file_path).uri().to_string();
+    match dev.backend {
+        DeviceBackend::Valent => {
+            let uri_list = vec![uri.clone()];
+            if activate_valent_action(&dev.object_path, "share.uris", vec![Value::from(uri_list)])
+                .is_ok()
+            {
+                return Ok(());
+            }
+            activate_valent_action(&dev.object_path, "share.uri", vec![Value::from(uri)])
+        }
+        DeviceBackend::KdeConnect => {
+            if let Ok(conn) = Connection::session() {
+                let share_path = format!("{}/share", dev.object_path);
+                let res = conn.call_method(
+                    Some(KDE_SERVICE),
+                    share_path.as_str(),
+                    Some("org.kde.kdeconnect.device.share"),
+                    "shareUrl",
+                    &(uri.as_str(),),
+                );
+                if res.is_ok() {
+                    return Ok(());
+                }
+            }
+            Command::new("kdeconnect-cli")
+                .args(["-d", &dev.id, "--share", &file_path.to_string_lossy()])
+                .status()
+                .map_err(|e| TypeRError::KdeConnect(e.to_string()))?;
+            Ok(())
+        }
+    }
+}
+
+fn activate_valent_action(
+    obj_path: &str,
+    action_name: &str,
+    params: Vec<Value<'_>>,
+) -> Result<()> {
     let conn = Connection::session().map_err(|e| TypeRError::KdeConnect(e.to_string()))?;
-    let sftp_path = format!("{}/devices/{}/sftp", ROOT_PATH, device_id);
+    let platform_data: HashMap<&str, Value<'_>> = HashMap::new();
     conn.call_method(
-        Some(SERVICE),
-        sftp_path.as_str(),
-        Some("org.kde.kdeconnect.device.sftp"),
-        "unmount",
-        &(),
+        Some(VALENT_SERVICE),
+        obj_path,
+        Some("org.gtk.Actions"),
+        "Activate",
+        &(action_name, params, platform_data),
     )
     .map_err(|e| TypeRError::KdeConnect(e.to_string()))?;
     Ok(())
 }
 
-pub fn share_file(device_id: &str, file_path: &Path) -> Result<()> {
-    let url = format!("file://{}", file_path.to_string_lossy());
-    if let Ok(conn) = Connection::session() {
-        let share_path = format!("{}/devices/{}/share", ROOT_PATH, device_id);
-        let res = conn.call_method(
-            Some(SERVICE),
-            share_path.as_str(),
-            Some("org.kde.kdeconnect.device.share"),
-            "shareUrl",
-            &(url.as_str(),),
-        );
-        if res.is_ok() {
-            return Ok(());
+/// Discovers active KDE Connect / Valent SFTP mounts (ports 1739..=1764) in GVfs.
+fn find_valent_sftp_mounts() -> Vec<(String, PathBuf)> {
+    let mut found = Vec::new();
+
+    let vm = gio::VolumeMonitor::get();
+    for m in vm.mounts() {
+        let root = m.root();
+        let uri = root.uri();
+        if uri.starts_with("sftp://") && is_kde_sftp_port(&uri) {
+            if let Some(p) = root.path() {
+                found.push((m.name().to_string(), p));
+            }
         }
     }
-    Command::new("kdeconnect-cli")
-        .args(["-d", device_id, "--share", &file_path.to_string_lossy()])
-        .status()
-        .map_err(|e| TypeRError::KdeConnect(e.to_string()))?;
-    Ok(())
+
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+        let gvfs_dir = PathBuf::from(runtime_dir).join("gvfs");
+        if let Ok(entries) = std::fs::read_dir(gvfs_dir) {
+            for ent in entries.flatten() {
+                let fname = ent.file_name().to_string_lossy().to_string();
+                if fname.starts_with("sftp:") && is_kde_sftp_port(&fname) {
+                    let path = ent.path();
+                    if !found.iter().any(|(_, p)| p == &path) {
+                        found.push((fname, path));
+                    }
+                }
+            }
+        }
+    }
+
+    found
+}
+
+fn is_kde_sftp_port(s: &str) -> bool {
+    (1739..=1764).any(|p| s.contains(&format!("port={}", p)) || s.contains(&format!(":{}", p)))
+}
+
+fn match_gvfs_mount(mounts: &[(String, PathBuf)], name: &str, id: &str) -> Option<PathBuf> {
+    let low_name = name.to_lowercase();
+    let low_id = id.to_lowercase();
+    if let Some((_, path)) = mounts.iter().find(|(label, path)| {
+        let l = label.to_lowercase();
+        let p = path.to_string_lossy().to_lowercase();
+        l.contains(&low_name) || p.contains(&low_name) || l.contains(&low_id) || p.contains(&low_id)
+    }) {
+        return Some(path.clone());
+    }
+    if mounts.len() == 1 {
+        return Some(mounts[0].1.clone());
+    }
+    None
+}
+
+fn val_as_string(v: &OwnedValue) -> Option<String> {
+    let val: &Value<'_> = v;
+    match val {
+        Value::Str(s) => Some(s.as_str().to_string()),
+        _ => None,
+    }
+}
+
+fn val_as_u32(v: &OwnedValue) -> Option<u32> {
+    let val: &Value<'_> = v;
+    match val {
+        Value::U32(u) => Some(*u),
+        Value::I32(i) if *i >= 0 => Some(*i as u32),
+        _ => None,
+    }
 }
 
 fn get_string_prop(conn: &Connection, path: &str, iface: &str, prop: &str) -> Option<String> {
     let msg = conn
         .call_method(
-            Some(SERVICE),
+            Some(KDE_SERVICE),
             path,
             Some("org.freedesktop.DBus.Properties"),
             "Get",
             &(iface, prop),
         )
         .ok()?;
-    let val = msg.body().deserialize::<zbus::zvariant::OwnedValue>().ok()?;
+    let val = msg.body().deserialize::<OwnedValue>().ok()?;
     String::try_from(val).ok()
 }
 
 fn get_bool_prop(conn: &Connection, path: &str, iface: &str, prop: &str) -> Option<bool> {
     let msg = conn
         .call_method(
-            Some(SERVICE),
+            Some(KDE_SERVICE),
             path,
             Some("org.freedesktop.DBus.Properties"),
             "Get",
             &(iface, prop),
         )
         .ok()?;
-    let val = msg.body().deserialize::<zbus::zvariant::OwnedValue>().ok()?;
+    let val = msg.body().deserialize::<OwnedValue>().ok()?;
     bool::try_from(val).ok()
 }
 
 fn get_i32_prop(conn: &Connection, path: &str, iface: &str, prop: &str) -> Option<i32> {
     let msg = conn
         .call_method(
-            Some(SERVICE),
+            Some(KDE_SERVICE),
             path,
             Some("org.freedesktop.DBus.Properties"),
             "Get",
             &(iface, prop),
         )
         .ok()?;
-    let val = msg.body().deserialize::<zbus::zvariant::OwnedValue>().ok()?;
+    let val = msg.body().deserialize::<OwnedValue>().ok()?;
     i32::try_from(val).ok()
 }
 
-fn call_mount_point(conn: &Connection, sftp_path: &str) -> Option<PathBuf> {
+fn call_kde_mount_point(conn: &Connection, sftp_path: &str) -> Option<PathBuf> {
     let msg = conn
         .call_method(
-            Some(SERVICE),
+            Some(KDE_SERVICE),
             sftp_path,
             Some("org.kde.kdeconnect.device.sftp"),
             "mountPoint",

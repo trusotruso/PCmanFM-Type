@@ -6,9 +6,8 @@ use std::time::{Duration, Instant};
 
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, CheckButton, EventControllerKey, FlowBox, GestureClick, Image,
-    Label, ListBox, ListBoxRow, Orientation, Overlay, Popover, ScrolledWindow, SearchEntry,
-    Separator,
+    Align, Box as GtkBox, Button, EventControllerKey, FlowBox, GestureClick, Image, Label,
+    ListBox, ListBoxRow, Orientation, Overlay, Popover, ScrolledWindow, SearchEntry, Separator,
 };
 
 use crate::app_config::ViewMode;
@@ -377,6 +376,40 @@ impl FilePane {
             .map(|r| r.entry.clone())
     }
 
+    pub fn copy_selected(&self) {
+        if let Some(e) = self.selected_entry() {
+            (self.callbacks.on_copy)(e.path);
+        }
+    }
+
+    pub fn cut_selected(&self) {
+        if let Some(e) = self.selected_entry() {
+            (self.callbacks.on_cut)(e.path);
+        }
+    }
+
+    pub fn paste_here(&self) {
+        let dir = self.state.borrow().path.clone();
+        (self.callbacks.on_paste)(dir);
+    }
+
+    pub fn rename_selected(&self) {
+        if let Some(e) = self.selected_entry() {
+            (self.callbacks.on_rename)(e.path);
+        }
+    }
+
+    pub fn trash_selected(&self) {
+        let is_trash = self.state.borrow().is_trash;
+        if let Some(e) = self.selected_entry() {
+            if is_trash {
+                (self.callbacks.on_delete_perm)(e.path);
+            } else {
+                (self.callbacks.on_trash)(e.path);
+            }
+        }
+    }
+
     pub fn refresh(&self, is_active: bool) {
         let (path, is_trash, show_hidden, dirs_first, filter_text, sort_field, sort_dir, view_mode, expanded) = {
             let st = self.state.borrow();
@@ -457,12 +490,64 @@ impl FilePane {
     }
 
     fn render_details(&self, rows: &[FlatRow], selected_opt: Option<PathBuf>, is_trash: bool) {
+        let cur_field = self.state.borrow().sort_field;
+        let cur_dir = self.state.borrow().sort_dir;
+
+        let make_col_header = |title: &str, field: SortField, width_px: i32, hexpand: bool, right_align: bool| {
+            let arrow = if cur_field == field {
+                if cur_dir == SortDir::Asc { " ▲" } else { " ▼" }
+            } else {
+                ""
+            };
+            let btn = Button::with_label(&format!("{}{}", title, arrow));
+            btn.add_css_class("flat");
+            btn.set_hexpand(hexpand);
+            if width_px > 0 {
+                btn.set_width_request(width_px);
+            }
+            if let Some(child) = btn.child() {
+                child.set_halign(if right_align { Align::End } else { Align::Start });
+            }
+            let st_sort = self.state.clone();
+            let focus_cb = self.callbacks.on_focus.clone();
+            btn.connect_clicked(move |_| {
+                {
+                    let mut st = st_sort.borrow_mut();
+                    if st.sort_field == field {
+                        st.sort_dir = match st.sort_dir {
+                            SortDir::Asc => SortDir::Desc,
+                            SortDir::Desc => SortDir::Asc,
+                        };
+                    } else {
+                        st.sort_field = field;
+                        st.sort_dir = SortDir::Asc;
+                    }
+                }
+                focus_cb();
+            });
+            btn
+        };
+
+        // Classic PCManFM column header strip with matched column widths
+        let header_row = GtkBox::new(Orientation::Horizontal, 6);
+        header_row.add_css_class("typer-col-header");
+        header_row.set_margin_start(6);
+        header_row.set_margin_end(6);
+        let exp_hdr_pad = GtkBox::new(Orientation::Horizontal, 0);
+        exp_hdr_pad.set_width_request(24);
+        header_row.append(&exp_hdr_pad);
+        header_row.append(&make_col_header("Name", SortField::Name, 0, true, false));
+        header_row.append(&make_col_header("Size", SortField::Size, 84, false, true));
+        header_row.append(&make_col_header("Description", SortField::Type, 136, false, false));
+        header_row.append(&make_col_header("Modified", SortField::Modified, 144, false, true));
+        self.content_box.append(&header_row);
+
         let list = ListBox::new();
         list.set_selection_mode(gtk4::SelectionMode::None);
 
         for row_data in rows {
             let entry = &row_data.entry;
-            let row_box = GtkBox::new(Orientation::Horizontal, 8);
+            let row_box = GtkBox::new(Orientation::Horizontal, 6);
             row_box.add_css_class("typer-row");
             row_box.set_margin_start((row_data.depth as i32) * 16);
 
@@ -471,20 +556,7 @@ impl FilePane {
                 row_box.add_css_class("typer-row-selected");
             }
 
-            let cb = CheckButton::new();
-            cb.set_active(is_selected);
-            let cb_entry = entry.clone();
-            let st_cb = self.state.clone();
-            let sel_cb = self.callbacks.on_selection_changed.clone();
-            cb.connect_toggled(move |btn| {
-                if btn.is_active() {
-                    st_cb.borrow_mut().selected_path = Some(cb_entry.path.clone());
-                    sel_cb(Some(cb_entry.clone()));
-                }
-            });
-            row_box.append(&cb);
-
-            // Dolphin inline folder expansion arrow
+            // Fixed-width expander slot so file and folder icons align cleanly
             if entry.is_dir && !is_trash {
                 let expanded = self.state.borrow().expanded.contains(&entry.path);
                 let exp_btn = Button::from_icon_name(if expanded {
@@ -493,6 +565,7 @@ impl FilePane {
                     "pan-end-symbolic"
                 });
                 exp_btn.add_css_class("flat");
+                exp_btn.set_width_request(24);
                 let st_exp = self.state.clone();
                 let exp_path = entry.path.clone();
                 let refresh_cb = self.callbacks.on_focus.clone();
@@ -505,38 +578,52 @@ impl FilePane {
                     refresh_cb();
                 });
                 row_box.append(&exp_btn);
+            } else {
+                let pad = GtkBox::new(Orientation::Horizontal, 0);
+                pad.set_width_request(24);
+                row_box.append(&pad);
             }
 
             let icon = Image::from_icon_name(icon_name_for(entry));
+            icon.set_pixel_size(16);
             let name = Label::new(Some(&entry.name));
             name.set_hexpand(true);
             name.set_halign(Align::Start);
             name.set_ellipsize(gtk4::pango::EllipsizeMode::End);
 
             let size = Label::new(Some(&if entry.is_dir {
-                "—".to_string()
+                String::new()
             } else {
                 vfs::format_bytes(entry.size)
             }));
             size.add_css_class("typer-muted");
             size.add_css_class("typer-mono");
-            size.set_width_chars(10);
-            size.set_halign(Align::End);
+            size.set_width_request(84);
+            size.set_xalign(1.0);
+
+            let kind = Label::new(Some(&entry.mime_label));
+            kind.add_css_class("typer-muted");
+            kind.set_width_request(136);
+            kind.set_xalign(0.0);
+            kind.set_ellipsize(gtk4::pango::EllipsizeMode::End);
 
             let date = Label::new(Some(&vfs::format_date(entry.modified_secs)));
             date.add_css_class("typer-muted");
             date.add_css_class("typer-mono");
-            date.set_width_chars(17);
-            date.set_halign(Align::End);
+            date.set_width_request(144);
+            date.set_xalign(1.0);
 
             row_box.append(&icon);
             row_box.append(&name);
             row_box.append(&size);
+            row_box.append(&kind);
             row_box.append(&date);
 
             self.attach_item_gestures(&row_box, entry, is_trash);
 
             let lrow = ListBoxRow::new();
+            lrow.set_selectable(false);
+            lrow.set_activatable(false);
             lrow.set_child(Some(&row_box));
             list.append(&lrow);
         }
@@ -560,7 +647,7 @@ impl FilePane {
                 let b = GtkBox::new(Orientation::Vertical, 4);
                 b.set_width_request(96);
                 let img = Image::from_icon_name(icon_name_for(entry));
-                img.set_pixel_size(36);
+                img.set_pixel_size(48);
                 let lbl = Label::new(Some(&entry.name));
                 lbl.set_max_width_chars(13);
                 lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
@@ -571,6 +658,7 @@ impl FilePane {
                 let b = GtkBox::new(Orientation::Horizontal, 6);
                 b.set_width_request(180);
                 let img = Image::from_icon_name(icon_name_for(entry));
+                img.set_pixel_size(16);
                 let lbl = Label::new(Some(&entry.name));
                 lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
                 lbl.set_halign(Align::Start);
@@ -728,7 +816,7 @@ fn show_context_popover(
         let nf_cb = cb.on_new_folder.clone();
         add_action("New Folder (F10)", Box::new(move || nf_cb(nf_dir.clone())));
 
-        // KDE Connect share targets
+        // Valent / KDE Connect share targets
         if !entry.is_dir {
             let devices: Vec<KdeDevice> = (cb.get_devices)()
                 .into_iter()
@@ -736,21 +824,20 @@ fn show_context_popover(
                 .collect();
             if !devices.is_empty() {
                 menu.append(&Separator::new(Orientation::Horizontal));
-                let lbl = Label::new(Some("Send via KDE Connect"));
+                let lbl = Label::new(Some("Send to Device"));
                 lbl.add_css_class("typer-muted");
                 lbl.set_halign(Align::Start);
                 lbl.set_margin_start(8);
                 menu.append(&lbl);
 
                 for dev in devices {
-                    let dev_id = dev.id.clone();
-                    let dev_name = dev.name.clone();
+                    let dev_clone = dev.clone();
                     let fpath = entry.path.clone();
                     let status = cb.on_status.clone();
                     add_action(
                         &dev.name,
-                        Box::new(move || match kdeconnect::share_file(&dev_id, &fpath) {
-                            Ok(()) => status(format!("Sent to {}", dev_name)),
+                        Box::new(move || match kdeconnect::share_file(&dev_clone, &fpath) {
+                            Ok(()) => status(format!("Sent to {}", dev_clone.name)),
                             Err(e) => status(format!("Send failed: {}", e)),
                         }),
                     );
