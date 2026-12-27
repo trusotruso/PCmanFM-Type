@@ -159,7 +159,7 @@ fn read_valent_battery(conn: &Connection, obj_path: &str) -> (Option<i32>, bool)
 
     let Ok((_, _, states)) = reply
         .body()
-        .deserialize::<(bool, zbus::zvariant::OwnedSignature, Vec<OwnedValue>)>()
+        .deserialize::<(bool, zbus::zvariant::Signature, Vec<OwnedValue>)>()
     else {
         return (None, false);
     };
