@@ -1,10 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { DEFAULT_PCMANFM_PREFS } from './types/fs';
 import type {
   ClipboardState,
   FsNode,
   GtkSettings,
   KdeDevice,
   PaneState,
+  PcmanfmPrefs,
   SidebarMode,
   SortField,
   TabState,
@@ -22,7 +24,14 @@ import {
   createInitialDeviceFs,
   createInitialLocalFs,
 } from './data/initialFs';
-import { DEFAULT_GTK_INI, parseGtkIni, serializeGtkFontFamily } from './utils/gtkConfig';
+import {
+  DEFAULT_GTK_CSS,
+  DEFAULT_GTK_INI,
+  hexToRgba,
+  parseGtkIni,
+  resolveEffectiveGtkPalette,
+  serializeGtkFontFamily,
+} from './utils/gtkConfig';
 import {
   TRASH_PATH,
   basename,
@@ -48,6 +57,7 @@ import { PreferencesModal } from './components/PreferencesModal';
 import { FileViewerModal } from './components/FileViewerModal';
 import { PropertiesModal } from './components/PropertiesModal';
 import { TransferToasts } from './components/TransferToasts';
+import { ResizeHandle } from './components/ResizeHandle';
 
 const STORAGE_KEY = 'pcmanfm_dolphin_state_v2';
 
@@ -70,13 +80,13 @@ function makePane(id: 'left' | 'right', path = '/home/user', viewMode: ViewMode 
   };
 }
 
-function makeTab(id: string, path = '/home/user'): TabState {
+function makeTab(id: string, path = '/home/user', viewMode: ViewMode = 'details'): TabState {
   return {
     id,
     splitView: false,
     activePaneId: 'left',
-    left: makePane('left', path, 'details'),
-    right: makePane('right', '/home/user/Documents', 'details'),
+    left: makePane('left', path, viewMode),
+    right: makePane('right', '/home/user/Documents', viewMode),
   };
 }
 
@@ -123,16 +133,35 @@ export default function App() {
     typeof saved?.blurPx === 'number' ? saved.blurPx : 14
   );
   const [gtkSettings, setGtkSettings] = useState<GtkSettings>(() =>
-    parseGtkIni(saved?.gtkRawIni ?? DEFAULT_GTK_INI)
+    parseGtkIni(saved?.gtkRawIni ?? DEFAULT_GTK_INI, saved?.gtkRawCss ?? DEFAULT_GTK_CSS)
   );
+  const [prefs, setPrefs] = useState<PcmanfmPrefs>(() => ({
+    ...DEFAULT_PCMANFM_PREFS,
+    ...(saved?.prefs ?? {}),
+  }));
 
-  // Layout & options
+  // Layout & resizable pane dimensions
   const [showSidebar, setShowSidebar] = useState(true);
   const [sidebarMode, setSidebarMode] = useState<SidebarMode>('places');
   const [showHidden, setShowHidden] = useState<boolean>(saved?.showHidden ?? false);
   const [dirsFirst, setDirsFirst] = useState<boolean>(saved?.dirsFirst ?? true);
   const [showInfoPanel, setShowInfoPanel] = useState(true);
   const [showTerminal, setShowTerminal] = useState(false);
+
+  const [sidebarWidth, setSidebarWidth] = useState<number>(
+    typeof saved?.sidebarWidth === 'number' ? Math.max(160, Math.min(460, saved.sidebarWidth)) : 232
+  );
+  const [infoPanelWidth, setInfoPanelWidth] = useState<number>(
+    typeof saved?.infoPanelWidth === 'number' ? Math.max(200, Math.min(480, saved.infoPanelWidth)) : 272
+  );
+  const [terminalHeight, setTerminalHeight] = useState<number>(
+    typeof saved?.terminalHeight === 'number' ? Math.max(110, Math.min(480, saved.terminalHeight)) : 184
+  );
+  const [splitRatio, setSplitRatio] = useState<number>(
+    typeof saved?.splitRatio === 'number' ? Math.max(0.2, Math.min(0.8, saved.splitRatio)) : 0.5
+  );
+  const splitContainerRef = useRef<HTMLDivElement>(null);
+  const dragBaseRef = useRef({ sidebar: 232, info: 272, terminal: 184, split: 0.5, splitW: 800 });
 
   // Tabs & panes
   const [tabs, setTabs] = useState<TabState[]>(() => [makeTab('tab_1', '/home/user')]);
@@ -179,7 +208,12 @@ export default function App() {
     return systemDark;
   }, [themeMode, gtkSettings.preferDarkTheme, systemDark]);
 
-  // Apply theme, opacity, blur, and GTK config variables cleanly onto root
+  const activePalette = useMemo(
+    () => resolveEffectiveGtkPalette(gtkSettings, resolvedDark),
+    [gtkSettings, resolvedDark]
+  );
+
+  // Apply imported GTK palette, opacity, blur, and font variables onto root
   useEffect(() => {
     const root = document.documentElement;
     root.classList.toggle('dark', resolvedDark);
@@ -188,14 +222,22 @@ export default function App() {
     root.style.setProperty('--win-blur', `${blurPx}px`);
     root.style.setProperty('--win-font', serializeGtkFontFamily(gtkSettings.fontName));
     root.style.setProperty('--win-font-size', `${gtkSettings.fontSizePx}px`);
-    if (gtkSettings.accentColor) {
-      root.style.setProperty('--win-accent', gtkSettings.accentColor);
-      root.style.setProperty('--win-accent-hover', gtkSettings.accentColor);
-    } else {
-      root.style.removeProperty('--win-accent');
-      root.style.removeProperty('--win-accent-hover');
-    }
-  }, [resolvedDark, opacity, blurPx, gtkSettings]);
+    root.style.setProperty('--win-bg-rgb', activePalette.bgRgb);
+    root.style.setProperty('--win-surface-rgb', activePalette.surfaceRgb);
+    root.style.setProperty('--win-sidebar-rgb', activePalette.sidebarRgb);
+    root.style.setProperty('--win-chrome-rgb', activePalette.chromeRgb);
+    root.style.setProperty('--win-terminal-rgb', activePalette.terminalRgb);
+    root.style.setProperty('--win-fg', activePalette.fg);
+    root.style.setProperty('--win-fg-muted', activePalette.fgMuted);
+    root.style.setProperty('--win-border', activePalette.border);
+    root.style.setProperty('--win-border-strong', activePalette.borderStrong);
+    root.style.setProperty('--win-hover', activePalette.hover);
+    root.style.setProperty('--win-active', hexToRgba(activePalette.accent, resolvedDark ? 0.24 : 0.14));
+    root.style.setProperty('--win-active-strong', hexToRgba(activePalette.accent, resolvedDark ? 0.36 : 0.24));
+    root.style.setProperty('--win-accent', activePalette.accent);
+    root.style.setProperty('--win-accent-hover', activePalette.accentHover);
+    root.style.setProperty('--win-accent-fg', activePalette.accentFg);
+  }, [resolvedDark, opacity, blurPx, gtkSettings.enableAnimations, gtkSettings.fontName, gtkSettings.fontSizePx, activePalette]);
 
   // Persist to localStorage (debounced gently)
   useEffect(() => {
@@ -212,7 +254,13 @@ export default function App() {
             blurPx,
             showHidden,
             dirsFirst,
+            sidebarWidth,
+            infoPanelWidth,
+            terminalHeight,
+            splitRatio,
             gtkRawIni: gtkSettings.rawIni,
+            gtkRawCss: gtkSettings.rawCss,
+            prefs,
           })
         );
       } catch {
@@ -220,7 +268,23 @@ export default function App() {
       }
     }, 300);
     return () => window.clearTimeout(timer);
-  }, [localFs, deviceFs, themeMode, wallpaperMode, opacity, blurPx, showHidden, dirsFirst, gtkSettings.rawIni]);
+  }, [
+    localFs,
+    deviceFs,
+    themeMode,
+    wallpaperMode,
+    opacity,
+    blurPx,
+    showHidden,
+    dirsFirst,
+    sidebarWidth,
+    infoPanelWidth,
+    terminalHeight,
+    splitRatio,
+    gtkSettings.rawIni,
+    gtkSettings.rawCss,
+    prefs,
+  ]);
 
   // Active tab/pane helpers
   const activeTab = useMemo(
@@ -990,7 +1054,7 @@ export default function App() {
         }));
       } else if (e.key === 'Delete' && activePane.selectedPaths.length > 0) {
         e.preventDefault();
-        if (isTrashPath(activePane.path)) {
+        if (isTrashPath(activePane.path) || !prefs.useTrash) {
           deletePermanent(activePane.selectedPaths);
         } else {
           moveNodesToTrash(activePane.selectedPaths);
@@ -998,6 +1062,9 @@ export default function App() {
       } else if (e.key === 'Backspace') {
         e.preventDefault();
         goUp();
+      } else if (e.altKey && e.key === 'Home') {
+        e.preventDefault();
+        navigatePane(activePane.id, prefs.customHomePath.trim() || '/home/user');
       } else if (e.key === '/') {
         e.preventDefault();
         updatePane(activePane.id, (p) => ({ ...p, showFilter: true }));
@@ -1016,7 +1083,7 @@ export default function App() {
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 't') {
         e.preventDefault();
         const id = `tab_${Date.now()}`;
-        setTabs((prev) => [...prev, makeTab(id, activePane.path)]);
+        setTabs((prev) => [...prev, makeTab(id, activePane.path, prefs.defaultViewMode)]);
         setActiveTabId(id);
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'w' && tabs.length > 1) {
         e.preventDefault();
@@ -1076,6 +1143,10 @@ export default function App() {
     handleUndo,
     moveNodesToTrash,
     moveOrCopyNodes,
+    navigatePane,
+    prefs.customHomePath,
+    prefs.defaultViewMode,
+    prefs.useTrash,
     pushToast,
     showHidden,
     tabs,
@@ -1166,6 +1237,7 @@ export default function App() {
         onEmptyTrash={emptyTrash}
         onRestoreSelected={() => restoreFromTrash(pane.selectedPaths)}
         cutPaths={cutPaths}
+        prefs={prefs}
       />
     );
   };
@@ -1235,22 +1307,16 @@ export default function App() {
           onUploadClick={() => uploadInputRef.current?.click()}
           onOpenLocalFolder={handleMountLocalFolder}
           onOpenPreferences={() => setShowPrefs(true)}
-          opacity={opacity}
-          onOpacityChange={setOpacity}
-          themeMode={themeMode}
-          resolvedDark={resolvedDark}
-          onCycleTheme={() =>
-            setThemeMode((prev) =>
-              prev === 'system' ? 'dark' : prev === 'dark' ? 'light' : 'system'
-            )
-          }
           gtkSettings={gtkSettings}
-          activeTitle={`${activePane.path} · ${gtkSettings.themeName}`}
+          activeTitle={activePane.path}
         />
 
         <TabBar
           tabs={tabs}
           activeTabId={activeTabId}
+          alwaysShowTabs={prefs.alwaysShowTabs}
+          hideTabClose={prefs.hideTabClose}
+          maxTabChars={prefs.maxTabChars}
           onSelectTab={setActiveTabId}
           onCloseTab={(id) => {
             if (tabs.length <= 1) return;
@@ -1262,70 +1328,144 @@ export default function App() {
           }}
           onNewTab={() => {
             const id = `tab_${Date.now()}`;
-            setTabs((prev) => [...prev, makeTab(id, activePane.path)]);
+            setTabs((prev) => [...prev, makeTab(id, activePane.path, prefs.defaultViewMode)]);
             setActiveTabId(id);
           }}
         />
 
-        {/* Workspace body */}
+        {/* Workspace body with drag-resizable panes */}
         <div className="flex-1 flex min-h-0 overflow-hidden">
           {showSidebar && (
-            <Sidebar
-              mode={sidebarMode}
-              onChangeMode={setSidebarMode}
-              activePath={activePane.path}
-              onNavigate={(p) => navigatePane(activePane.id, p)}
-              localFs={localFs}
-              showHidden={showHidden}
-              trashCount={trashCount}
-              devices={devices}
-              onToggleDeviceMount={handleToggleDeviceMount}
-              onPingDevice={handlePingDevice}
-              onDropFilesOnPath={(targetPath, sourcePaths) =>
-                moveOrCopyNodes(sourcePaths, targetPath, 'move')
-              }
-              onDropFilesOnDevice={sendToKdeDevice}
-            />
+            <>
+              <Sidebar
+                width={sidebarWidth}
+                mode={sidebarMode}
+                onChangeMode={setSidebarMode}
+                activePath={activePane.path}
+                onNavigate={(p) => navigatePane(activePane.id, p)}
+                localFs={localFs}
+                showHidden={showHidden}
+                trashCount={trashCount}
+                devices={devices}
+                prefs={prefs}
+                onToggleDeviceMount={handleToggleDeviceMount}
+                onPingDevice={handlePingDevice}
+                onDropFilesOnPath={(targetPath, sourcePaths) =>
+                  moveOrCopyNodes(sourcePaths, targetPath, 'move')
+                }
+                onDropFilesOnDevice={sendToKdeDevice}
+              />
+              <ResizeHandle
+                orientation="vertical"
+                title="Resize sidebar (double-click to reset)"
+                onDragStart={() => {
+                  dragBaseRef.current.sidebar = sidebarWidth;
+                }}
+                onDrag={(delta) =>
+                  setSidebarWidth(Math.max(160, Math.min(460, dragBaseRef.current.sidebar + delta)))
+                }
+                onReset={() => setSidebarWidth(232)}
+              />
+            </>
           )}
 
-          {/* Central panes + collapsible terminal */}
+          {/* Central panes + collapsible resizable terminal */}
           <div className="flex-1 flex flex-col min-w-0 min-h-0">
-            <div className="flex-1 flex min-h-0 overflow-hidden divide-x divide-[var(--win-border-strong)]">
-              {renderPane(activeTab.left)}
-              {activeTab.splitView && renderPane(activeTab.right)}
+            <div ref={splitContainerRef} className="flex-1 flex min-h-0 overflow-hidden">
+              {activeTab.splitView ? (
+                <>
+                  <div
+                    className="flex min-w-[160px] min-h-0"
+                    style={{ flexBasis: `${splitRatio * 100}%`, flexGrow: 0, flexShrink: 0 }}
+                  >
+                    {renderPane(activeTab.left)}
+                  </div>
+                  <ResizeHandle
+                    orientation="vertical"
+                    title="Resize split panes (double-click to reset)"
+                    onDragStart={() => {
+                      dragBaseRef.current.split = splitRatio;
+                      dragBaseRef.current.splitW =
+                        splitContainerRef.current?.getBoundingClientRect().width || 800;
+                    }}
+                    onDrag={(delta) => {
+                      const ratio = dragBaseRef.current.split + delta / dragBaseRef.current.splitW;
+                      setSplitRatio(Math.max(0.2, Math.min(0.8, ratio)));
+                    }}
+                    onReset={() => setSplitRatio(0.5)}
+                  />
+                  <div className="flex flex-1 min-w-[160px] min-h-0">
+                    {renderPane(activeTab.right)}
+                  </div>
+                </>
+              ) : (
+                renderPane(activeTab.left)
+              )}
             </div>
 
             {showTerminal && (
-              <TerminalDrawer
-                cwd={activePane.path}
-                fsMap={activeFsMap}
-                devices={devices}
-                gtkSettings={gtkSettings}
-                showHidden={showHidden}
-                onClose={() => setShowTerminal(false)}
-                onNavigate={(p) => navigatePane(activePane.id, p)}
-                onMkdir={(p) => handleCreateFolder(p)}
-                onTouch={(p, c) => handleCreateFile(p, c)}
-                onRemove={(p) => moveNodesToTrash([p])}
-                onPingDevice={handlePingDevice}
-                onSendFileToDevice={(devId, filePath) => sendToKdeDevice(devId, [filePath])}
-              />
+              <>
+                <ResizeHandle
+                  orientation="horizontal"
+                  title="Resize terminal (double-click to reset)"
+                  onDragStart={() => {
+                    dragBaseRef.current.terminal = terminalHeight;
+                  }}
+                  onDrag={(delta) =>
+                    setTerminalHeight(
+                      Math.max(110, Math.min(480, dragBaseRef.current.terminal - delta))
+                    )
+                  }
+                  onReset={() => setTerminalHeight(184)}
+                />
+                <TerminalDrawer
+                  height={terminalHeight}
+                  cwd={activePane.path}
+                  fsMap={activeFsMap}
+                  devices={devices}
+                  gtkSettings={gtkSettings}
+                  showHidden={showHidden}
+                  onClose={() => setShowTerminal(false)}
+                  onNavigate={(p) => navigatePane(activePane.id, p)}
+                  onMkdir={(p) => handleCreateFolder(p)}
+                  onTouch={(p, c) => handleCreateFile(p, c)}
+                  onRemove={(p) => moveNodesToTrash([p])}
+                  onPingDevice={handlePingDevice}
+                  onSendFileToDevice={(devId, filePath) => sendToKdeDevice(devId, [filePath])}
+                />
+              </>
             )}
           </div>
 
           {showInfoPanel && (
-            <InfoPanel
-              selectedNodes={selectedNodes}
-              currentPath={activePane.path}
-              fsMap={activeFsMap}
-              devices={devices}
-              onClose={() => setShowInfoPanel(false)}
-              onOpenNode={(n) => handleOpenNode(activePane.id, n)}
-              onDownloadNode={triggerNodeDownload}
-              onTrashSelected={() => moveNodesToTrash(activePane.selectedPaths)}
-              onSendToDevice={sendToKdeDevice}
-              onPingDevice={handlePingDevice}
-            />
+            <>
+              <ResizeHandle
+                orientation="vertical"
+                title="Resize info panel (double-click to reset)"
+                onDragStart={() => {
+                  dragBaseRef.current.info = infoPanelWidth;
+                }}
+                onDrag={(delta) =>
+                  setInfoPanelWidth(
+                    Math.max(200, Math.min(480, dragBaseRef.current.info - delta))
+                  )
+                }
+                onReset={() => setInfoPanelWidth(272)}
+              />
+              <InfoPanel
+                width={infoPanelWidth}
+                selectedNodes={selectedNodes}
+                currentPath={activePane.path}
+                fsMap={activeFsMap}
+                devices={devices}
+                onClose={() => setShowInfoPanel(false)}
+                onOpenNode={(n) => handleOpenNode(activePane.id, n)}
+                onDownloadNode={triggerNodeDownload}
+                onTrashSelected={() => moveNodesToTrash(activePane.selectedPaths)}
+                onSendToDevice={sendToKdeDevice}
+                onPingDevice={handlePingDevice}
+              />
+            </>
           )}
         </div>
 
@@ -1340,7 +1480,7 @@ export default function App() {
                 <span aria-hidden="true">·</span>
                 <span className="text-[var(--win-fg)] font-mono-tabular">
                   {selectedNodes.length} selected
-                  {selectedBytes > 0 ? ` (${formatBytes(selectedBytes)})` : ''}
+                  {selectedBytes > 0 ? ` (${formatBytes(selectedBytes, prefs.siUnits)})` : ''}
                 </span>
               </>
             )}
@@ -1358,8 +1498,6 @@ export default function App() {
             )}
           </div>
           <div className="flex items-center gap-2 shrink-0 font-mono-tabular">
-            <span className="hidden sm:inline">{gtkSettings.themeName}</span>
-            <span className="hidden sm:inline" aria-hidden="true">·</span>
             <span>BG {Math.round(opacity * 100)}%</span>
           </div>
         </footer>
@@ -1385,7 +1523,7 @@ export default function App() {
           onOpenInNewTab={() => {
             if (contextMenu.targetNode?.kind === 'folder') {
               const id = `tab_${Date.now()}`;
-              setTabs((prev) => [...prev, makeTab(id, contextMenu.targetNode!.path)]);
+              setTabs((prev) => [...prev, makeTab(id, contextMenu.targetNode!.path, prefs.defaultViewMode)]);
               setActiveTabId(id);
             }
           }}
@@ -1453,6 +1591,9 @@ export default function App() {
       {/* Modals */}
       {showPrefs && (
         <PreferencesModal
+          prefs={prefs}
+          onUpdatePrefs={(patch) => setPrefs((prev) => ({ ...prev, ...patch }))}
+          currentPath={activePane.path}
           themeMode={themeMode}
           onChangeThemeMode={setThemeMode}
           wallpaperMode={wallpaperMode}
@@ -1464,22 +1605,32 @@ export default function App() {
           dirsFirst={dirsFirst}
           onToggleDirsFirst={() => setDirsFirst((v) => !v)}
           gtkSettings={gtkSettings}
-          onApplyGtkIni={(rawIni) => {
-            const parsed = parseGtkIni(rawIni);
+          activePalette={activePalette}
+          onApplyGtkConfig={(rawIni, rawCss) => {
+            const parsed = parseGtkIni(rawIni, rawCss);
             setGtkSettings(parsed);
-            // Keep ~/.config/gtk-4.0/settings.ini in sync inside the VFS too
+            // Keep ~/.config/gtk-4.0/{settings.ini,gtk.css} in sync inside the VFS
             setLocalFs((prev) => {
+              const next = { ...prev };
               const iniPath = '/home/user/.config/gtk-4.0/settings.ini';
-              if (!prev[iniPath]) return prev;
-              return {
-                ...prev,
-                [iniPath]: {
-                  ...prev[iniPath],
+              if (next[iniPath]) {
+                next[iniPath] = {
+                  ...next[iniPath],
                   content: rawIni,
                   size: new Blob([rawIni]).size,
                   modified: Date.now(),
-                },
-              };
+                };
+              }
+              const cssPath = '/home/user/.config/gtk-4.0/gtk.css';
+              if (next[cssPath]) {
+                next[cssPath] = {
+                  ...next[cssPath],
+                  content: rawCss,
+                  size: new Blob([rawCss]).size,
+                  modified: Date.now(),
+                };
+              }
+              return next;
             });
             pushToast(`Applied GTK theme "${parsed.themeName}"`, 'success');
           }}
@@ -1502,7 +1653,9 @@ export default function App() {
               return map;
             });
             if (filePath.endsWith('gtk-4.0/settings.ini') || filePath.endsWith('gtk-3.0/settings.ini')) {
-              setGtkSettings(parseGtkIni(content));
+              setGtkSettings((prev) => parseGtkIni(content, prev.rawCss));
+            } else if (filePath.endsWith('gtk-4.0/gtk.css') || filePath.endsWith('gtk-3.0/gtk.css')) {
+              setGtkSettings((prev) => parseGtkIni(prev.rawIni, content));
             }
             pushToast(`Saved ${basename(filePath)}`, 'success');
           }}

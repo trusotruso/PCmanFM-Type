@@ -1,10 +1,26 @@
 # PCmanFM-TypeR
 
-A complete Rust + GTK4 Linux file manager combining **PCManFM** speed, **KDE Dolphin** power features, **KDE Connect** D-Bus integration, **Windows-style type-ahead jump navigation**, native **system GTK config** loading (`gtk-4.0/settings.ini` & `gtk-3.0/settings.ini`), and a **background-only RGBA opacity slider** that keeps text and icons sharp at full contrast.
+A Rust + GTK4 translation of **PCManFM**'s architecture and profile config (`~/.config/pcmanfm/default/pcmanfm.conf` and `~/.config/gtk-3.0/bookmarks`), extended with **KDE Dolphin** power features, **KDE Connect** D-Bus integration, **Windows-style type-ahead jump navigation**, native **system GTK config** loading (`gtk-4.0/settings.ini` & `gtk-3.0/settings.ini`), and a **background-only RGBA opacity slider** that keeps text and icons sharp at full contrast.
+
+## PCManFM C → Rust Module Map
+
+| Upstream `lxde/pcmanfm` | `pcmanfm-typer` (Rust) |
+|---|---|
+| `src/app-config.c` / `.h` (`FmAppConfig`, `.directory`) | `src/app_config.rs` (`FmWallpaperMode`, `FmOpenMethod`, `FmDesktopConfig`, `FmToolbarConfig`, `FmAutorunChoice`, `FmFolderConfig`, `pcmanfm.conf` load/save + `bg_alpha` & `GtkConfig`) |
+| `src/connect-server.c` (`ConnectDlg`) | `src/connect_server.rs` (`sftp://`, `ftp://`, `dav://`, `davs://` dialog, port defaults 22/21/80/443, anonymous vs user validation, URI builder) |
+| `src/volume-manager.c` | `src/volume_manager.rs` (GVFS / `gio::VolumeMonitor` real mounted drives in sidebar) |
+| `src/tab-page.c` / `.h` (`FmTabPage`, `FmStatusTextType`) | `src/tab_page.rs` (tab/split container, status text slots, truncated tab titles) |
+| `src/main-win-ui.c` & `src/main-win.c` / `.h` | `src/ui/window.rs` (toolbar, `F5`/`Ctrl+R`, `Alt+Left`/`Alt+Right`/`Alt+Up`/`Alt+Home`, `Alt+D`, `Ctrl+E`, `Ctrl+B`, `Ctrl+D`, `Ctrl+1/2/3`, `F10`, plus Dolphin `F3`/`F4`/`F9`/`F11`) |
+| `libfm` GTK bookmarks | `src/bookmarks.rs` (read & append `~/.config/gtk-3.0/bookmarks`) |
+| `src/pref.c` | `src/ui/dialogs.rs` |
+| Folder view / side pane | `src/ui/file_pane.rs` (also applies per-folder `.directory` overrides), `src/ui/sidebar.rs`, `src/ui/breadcrumb.rs` |
+| TypeR additions | `src/theme.rs` (background-only alpha), `src/typeahead.rs` (Windows jump), `src/kdeconnect.rs` (`zbus` D-Bus), `src/ui/info_panel.rs`, `src/ui/terminal.rs`, `src/history.rs` |
+
+> **Upstream translation scope:** `app_config.rs`, `connect_server.rs`, `volume_manager.rs`, `tab_page.rs`, `bookmarks.rs`, and the accelerators in `ui/window.rs` were translated directly from upstream `lxde/pcmanfm`. GTK2/`libfm` internals are adapted to GTK4/Rust, and desktop-icon management (`desktop.c`) is not ported.
 
 ## System Dependencies
 
-- **Arch Linux**: `sudo pacman -S gtk4 glib2 base-devel pkgconf`
+- **Arch Linux**: `sudo pacman -S rust gtk4 glib2 base-devel pkgconf`
 - **Debian / Ubuntu**: `sudo apt install libgtk-4-dev build-essential pkg-config`
 - **Fedora**: `sudo dnf install gtk4-devel gcc pkg-config`
 
@@ -27,33 +43,3 @@ With full VTE PTY terminal support:
 ```sh
 cargo build --release --features vte-terminal
 ```
-
-## Features
-
-- **System GTK Config Reader**: Automatically reads `$XDG_CONFIG_HOME/gtk-4.0/settings.ini` (falling back to `gtk-3.0/settings.ini`), respects `GTK_THEME`, and adapts to `org.freedesktop.portal.Settings` color-scheme changes when `gtk-application-prefer-dark-theme` is unset.
-- **Background-Only Opacity Slider (25%–100%)**: Rewrites only `background-color: rgba(..., alpha)` in GTK4 CSS so Pango text, icons, and hairline borders remain at `1.0` opacity. Double-click the label to reset to `100%`.
-- **Windows-Style Type-Ahead Jump**: Typing printable characters in a focused pane never opens search—it immediately jumps selection to matching filenames. Repeating a single key cycles matches; typing rapidly matches prefixes within an 800ms window.
-- **KDE Connect D-Bus Integration**: Lists paired devices over `org.kde.kdeconnect`, shows online/battery/charging state, mounts/unmounts SFTP storage directly into panes or Split View, rings/pings devices, and sends files via `share` plugin (right-click or Info panel).
-- **Dolphin Features**: Split View (`F3`), Tabs (`Ctrl+T` / `Ctrl+W`), Editable Breadcrumb Bar (`Ctrl+L`), Details View inline folder expansion, Information & Preview Panel (`F11`), Bottom Filter Bar (`Ctrl+I` or `/`), Synced Terminal Drawer (`F4`), Undo/Redo (`Ctrl+Z`), FreeDesktop XDG Trash with Restore & Empty Trash, Drag-and-Drop moves, and interactive POSIX permissions editor.
-- **Preferences & Live GTK Editor**: Edit and apply `settings.ini` directly from inside the app and persist window opacity, sort order, and hidden-file defaults to `~/.config/pcmanfm-typer/config.toml`.
-
-## Keyboard Shortcuts
-
-| Shortcut | Action |
-|---|---|
-| `a-z`, `0-9` (focused pane) | Windows-style jump to file (repeat key to cycle) |
-| `F2` | Rename selected item |
-| `F3` | Toggle Split View |
-| `F4` | Toggle synced Terminal drawer |
-| `F9` | Toggle Places / Directory Tree sidebar |
-| `F10` | New folder |
-| `F11` | Toggle Information & Preview panel |
-| `Ctrl+H` | Show / hide dotfiles |
-| `Ctrl+L` | Edit location path directly |
-| `Ctrl+T` / `Ctrl+W` | New tab / close tab |
-| `Ctrl+I` or `/` | Toggle live Filter bar |
-| `Ctrl+1` / `2` / `3` | Icons / Compact / Details view |
-| `Ctrl+C` / `X` / `V` | Copy / Cut / Paste |
-| `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / Redo |
-| `Delete` | Move to Trash (or permanently delete in Trash) |
-| `Backspace` | Go to parent directory |

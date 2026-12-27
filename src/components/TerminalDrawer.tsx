@@ -10,6 +10,7 @@ import {
 } from '../utils/fsHelpers';
 
 interface TerminalDrawerProps {
+  height: number;
   cwd: string;
   fsMap: Record<string, FsNode>;
   devices: KdeDevice[];
@@ -31,6 +32,7 @@ interface TermLine {
 }
 
 export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
+  height,
   cwd,
   fsMap,
   devices,
@@ -249,7 +251,10 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   };
 
   return (
-    <div className="fm-terminal h-44 shrink-0 border-t border-[var(--win-border-strong)] flex flex-col text-[#dce4ee]">
+    <div
+      style={{ height: `${height}px` }}
+      className="fm-terminal shrink-0 border-t border-[var(--win-border-strong)] flex flex-col text-[#dce4ee]"
+    >
       <div className="flex items-center justify-between px-3 h-7 border-b border-white/10 text-[11px] shrink-0">
         <div className="flex items-center gap-2 font-mono-tabular">
           <Terminal size={12} className="text-blue-400" />

@@ -120,20 +120,21 @@ export function detectMimeCategory(name: string, kind: 'folder' | 'file'): FsMim
   return 'binary';
 }
 
-export function formatBytes(bytes: number): string {
+export function formatBytes(bytes: number, siUnits = false): string {
   if (bytes === 0) return '0 B';
-  const k = 1024;
-  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  const k = siUnits ? 1000 : 1024;
+  const units = siUnits ? ['B', 'KB', 'MB', 'GB', 'TB'] : ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
   const i = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(k)));
   const val = bytes / Math.pow(k, i);
   return i === 0 ? `${bytes} B` : `${val.toFixed(val >= 100 ? 0 : 1)} ${units[i]}`;
 }
 
-export function formatDate(epochMs: number): string {
+export function formatDate(epochMs: number, isoDateOnly = false): string {
   const d = new Date(epochMs);
   const year = d.getFullYear();
   const mon = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');
+  if (isoDateOnly) return `${year}-${mon}-${day}`;
   const hr = String(d.getHours()).padStart(2, '0');
   const min = String(d.getMinutes()).padStart(2, '0');
   return `${year}-${mon}-${day} ${hr}:${min}`;

@@ -5,12 +5,15 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider,
-    EventControllerKey, GestureClick, Label, Orientation, Paned, Scale, Separator,
+    EventControllerKey, Label, Orientation, Paned, Separator,
 };
 
-use crate::config::{self, AppConfig, GtkConfig, ThemeMode, ViewMode};
+use crate::app_config::{self, FmAppConfig, GtkConfig, ThemeMode, ViewMode};
+use crate::bookmarks;
+use crate::connect_server;
 use crate::history::{HistoryManager, UndoAction};
 use crate::kdeconnect;
+use crate::tab_page::{FmStatusTextType, FmTabPage};
 use crate::theme;
 use crate::ui::dialogs;
 use crate::ui::file_pane::{FilePane, PaneCallbacks};
@@ -25,12 +28,11 @@ struct Clipboard {
 }
 
 pub fn build_main_window(app: &Application) {
-    let app_cfg = Rc::new(RefCell::new(AppConfig::load()));
+    let app_cfg = Rc::new(RefCell::new(FmAppConfig::load_from_profile()));
     let gtk_cfg = Rc::new(RefCell::new(GtkConfig::load_system()));
-    let system_dark = Rc::new(RefCell::new(config::query_system_prefers_dark()));
+    let system_dark = Rc::new(RefCell::new(app_config::query_system_prefers_dark()));
     let history = Rc::new(RefCell::new(HistoryManager::new(40)));
     let clipboard: Rc<RefCell<Option<Clipboard>>> = Rc::new(RefCell::new(None));
-    let split_active = Rc::new(RefCell::new(false));
     let active_left = Rc::new(RefCell::new(true));
 
     let provider = Rc::new(CssProvider::new());
@@ -45,8 +47,8 @@ pub fn build_main_window(app: &Application) {
     let window = ApplicationWindow::builder()
         .application(app)
         .title("PCmanFM-TypeR")
-        .default_width(1240)
-        .default_height(780)
+        .default_width(app_cfg.borrow().win_width)
+        .default_height(app_cfg.borrow().win_height)
         .build();
     window.add_css_class("typer-window");
 
@@ -70,6 +72,7 @@ pub fn build_main_window(app: &Application) {
     theme_lbl.add_css_class("typer-mono");
     status_bar.append(&status_lbl);
     status_bar.append(&theme_lbl);
+    status_bar.set_visible(app_cfg.borrow().show_statusbar);
 
     let set_status: Rc<dyn Fn(String)> = {
         let lbl = status_lbl.clone();
@@ -144,23 +147,12 @@ pub fn build_main_window(app: &Application) {
     info_btn.add_css_class("flat");
     info_btn.set_tooltip_text(Some("Toggle Information Panel (F11)"));
 
+    let connect_btn = Button::from_icon_name("network-server-symbolic");
+    connect_btn.add_css_class("flat");
+    connect_btn.set_tooltip_text(Some("Connect to Server (SFTP / FTP / WebDAV)"));
+
     let spacer = GtkBox::new(Orientation::Horizontal, 0);
     spacer.set_hexpand(true);
-
-    // Prominent background-only Opacity slider
-    let opacity_lbl = Label::new(Some("Opacity"));
-    opacity_lbl.add_css_class("typer-muted");
-    let opacity_scale = Scale::with_range(Orientation::Horizontal, 0.25, 1.0, 0.01);
-    opacity_scale.set_width_request(110);
-    opacity_scale.set_value(app_cfg.borrow().bg_alpha);
-    opacity_scale.set_tooltip_text(Some("Window background opacity (keeps text & icons at 100%)"));
-
-    let opacity_pct = Label::new(Some(&format!(
-        "{}%",
-        (app_cfg.borrow().bg_alpha * 100.0).round() as i32
-    )));
-    opacity_pct.add_css_class("typer-mono");
-    opacity_pct.set_width_chars(4);
 
     let prefs_btn = Button::from_icon_name("preferences-system-symbolic");
     prefs_btn.add_css_class("flat");
@@ -183,10 +175,8 @@ pub fn build_main_window(app: &Application) {
     toolbar.append(&split_btn);
     toolbar.append(&term_btn);
     toolbar.append(&info_btn);
+    toolbar.append(&connect_btn);
     toolbar.append(&Separator::new(Orientation::Vertical));
-    toolbar.append(&opacity_lbl);
-    toolbar.append(&opacity_scale);
-    toolbar.append(&opacity_pct);
     toolbar.append(&prefs_btn);
     root.append(&toolbar);
 
@@ -197,10 +187,6 @@ pub fn build_main_window(app: &Application) {
     let center_col = GtkBox::new(Orientation::Vertical, 0);
     center_col.set_hexpand(true);
     center_col.set_vexpand(true);
-
-    let panes_paned = Paned::new(Orientation::Horizontal);
-    panes_paned.set_vexpand(true);
-    panes_paned.set_hexpand(true);
 
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
 
@@ -461,21 +447,22 @@ pub fn build_main_window(app: &Application) {
         home.clone(),
         app_cfg.borrow().show_hidden,
         app_cfg.borrow().dirs_first,
-        app_cfg.borrow().default_view,
+        app_cfg.borrow().view_mode,
         make_callbacks(true),
     );
     let right_pane = FilePane::new(
         home.clone(),
         app_cfg.borrow().show_hidden,
         app_cfg.borrow().dirs_first,
-        app_cfg.borrow().default_view,
+        app_cfg.borrow().view_mode,
         make_callbacks(false),
     );
+    let tab_page = FmTabPage::new(left_pane.clone(), right_pane.clone());
     *left_pane_slot.borrow_mut() = Some(left_pane.clone());
     *right_pane_slot.borrow_mut() = Some(right_pane.clone());
+    tab_page.set_status_text(FmStatusTextType::Normal, "Ready".to_string());
 
-    panes_paned.set_start_child(Some(&left_pane.root));
-    center_col.append(&panes_paned);
+    center_col.append(&tab_page.paned);
 
     let active_pane_fn: Rc<dyn Fn() -> Rc<FilePane>> = {
         let lp = left_pane.clone();
@@ -484,7 +471,7 @@ pub fn build_main_window(app: &Application) {
         Rc::new(move || if *al.borrow() { lp.clone() } else { rp.clone() })
     };
 
-    let sidebar = Rc::new(Sidebar::new(SidebarCallbacks {
+    let sidebar_callbacks = SidebarCallbacks {
         on_navigate: {
             let ap = active_pane_fn.clone();
             Rc::new(move |path| ap().navigate_to(path))
@@ -494,8 +481,10 @@ pub fn build_main_window(app: &Application) {
             Rc::new(move || ap().open_trash())
         },
         on_status: set_status.clone(),
-    }));
-    sidebar.root.set_visible(app_cfg.borrow().show_sidebar);
+    };
+    let sidebar = Rc::new(Sidebar::new(sidebar_callbacks.clone()));
+    sidebar.root.set_width_request(140);
+    sidebar.root.set_visible(app_cfg.borrow().show_side_pane);
 
     let info_panel = Rc::new(InfoPanel::new({
         let slot = info_panel_slot.clone();
@@ -525,18 +514,45 @@ pub fn build_main_window(app: &Application) {
     ));
     terminal.root.set_visible(false);
     *term_slot.borrow_mut() = Some(terminal.clone());
-    center_col.append(&terminal.root);
+    let center_paned = Paned::new(Orientation::Vertical);
+    center_paned.set_vexpand(true);
+    center_paned.set_hexpand(true);
+    center_paned.set_start_child(Some(&center_col));
+    center_paned.set_end_child(Some(&terminal.root));
+    center_paned.set_resize_start_child(true);
+    center_paned.set_resize_end_child(false);
 
-    body.append(&sidebar.root);
-    body.append(&center_col);
-    body.append(&info_panel.root);
+    let left_paned = Paned::new(Orientation::Horizontal);
+    left_paned.set_vexpand(true);
+    left_paned.set_hexpand(true);
+    left_paned.set_position(app_cfg.borrow().splitter_pos);
+    left_paned.set_start_child(Some(&sidebar.root));
+    left_paned.set_end_child(Some(&center_paned));
+    left_paned.set_resize_start_child(false);
+    left_paned.set_resize_end_child(true);
+
+    let outer_paned = Paned::new(Orientation::Horizontal);
+    outer_paned.set_vexpand(true);
+    outer_paned.set_hexpand(true);
+    outer_paned.set_start_child(Some(&left_paned));
+    outer_paned.set_end_child(Some(&info_panel.root));
+    outer_paned.set_resize_start_child(true);
+    outer_paned.set_resize_end_child(false);
+
+    body.append(&outer_paned);
     root.append(&body);
     root.append(&status_bar);
 
     // Wire toolbar controls
     {
         let sb = sidebar.root.clone();
-        sidebar_btn.connect_clicked(move |_| sb.set_visible(!sb.is_visible()));
+        let cfg = app_cfg.clone();
+        sidebar_btn.connect_clicked(move |_| {
+            let next = !sb.is_visible();
+            sb.set_visible(next);
+            cfg.borrow_mut().show_side_pane = next;
+            let _ = cfg.borrow().save_profile();
+        });
     }
     {
         let ap = active_pane_fn.clone();
@@ -606,7 +622,7 @@ pub fn build_main_window(app: &Application) {
             cfg.borrow_mut().show_hidden = next;
             lp.state.borrow_mut().show_hidden = next;
             rp.state.borrow_mut().show_hidden = next;
-            let _ = cfg.borrow().save();
+            let _ = cfg.borrow().save_profile();
             rb();
         });
     }
@@ -617,16 +633,12 @@ pub fn build_main_window(app: &Application) {
     }
 
     let toggle_split: Rc<dyn Fn()> = {
-        let sa = split_active.clone();
-        let pp = panes_paned.clone();
-        let rp = right_pane.clone();
+        let tp = tab_page.clone();
+        let al = active_left.clone();
         Rc::new(move || {
-            let next = !*sa.borrow();
-            *sa.borrow_mut() = next;
-            if next {
-                pp.set_end_child(Some(&rp.root));
-            } else {
-                pp.set_end_child(None::<&gtk4::Widget>);
+            tp.toggle_split();
+            if !*tp.split_view.borrow() {
+                *al.borrow_mut() = true;
             }
         })
     };
@@ -649,63 +661,63 @@ pub fn build_main_window(app: &Application) {
 
     {
         let ip = info_panel.root.clone();
-        info_btn.connect_clicked(move |_| ip.set_visible(!ip.is_visible()));
-    }
-
-    // Opacity slider -> background-only RGBA alpha rewrite
-    {
-        let prov = provider.clone();
         let cfg = app_cfg.clone();
-        let gtk = gtk_cfg.clone();
-        let sys_dark = system_dark.clone();
-        let pct = opacity_pct.clone();
-        let badge = update_theme_badge.clone();
-        opacity_scale.connect_value_changed(move |scale| {
-            let alpha = scale.value().clamp(0.25, 1.0);
-            cfg.borrow_mut().bg_alpha = alpha;
-            pct.set_text(&format!("{}%", (alpha * 100.0).round() as i32));
-            let is_dark = gtk.borrow().resolve_is_dark(cfg.borrow().theme_mode, *sys_dark.borrow());
-            theme::apply_theme(&prov, &gtk.borrow(), is_dark, alpha);
-            let _ = cfg.borrow().save();
-            badge();
+        info_btn.connect_clicked(move |_| {
+            let next = !ip.is_visible();
+            ip.set_visible(next);
+            cfg.borrow_mut().show_info_panel = next;
+            let _ = cfg.borrow().save_profile();
         });
     }
 
-    // Double-click Opacity label to reset to 100%
     {
-        let dbl = GestureClick::new();
-        let scale = opacity_scale.clone();
-        dbl.connect_pressed(move |_, n, _, _| {
-            if n == 2 {
-                scale.set_value(1.0);
-            }
+        let win = window.clone();
+        let st = set_status.clone();
+        connect_btn.connect_clicked(move |_| {
+            let st_cb = st.clone();
+            connect_server::open_connect_dialog(
+                &win,
+                Rc::new(move |uri| {
+                    match std::process::Command::new("xdg-open").arg(&uri).spawn() {
+                        Ok(_) => st_cb(format!("Connecting to {}", uri)),
+                        Err(e) => st_cb(format!("Connect failed ({}): {}", uri, e)),
+                    }
+                }),
+            );
         });
-        opacity_lbl.add_controller(dbl);
     }
 
-    // Preferences & live GTK settings.ini editor
+    // Preferences (6-tab PCManFM notebook: opacity, layout, volumes, GTK config)
     {
         let win = window.clone();
         let cfg = app_cfg.clone();
         let gtk = gtk_cfg.clone();
         let sys_dark = system_dark.clone();
         let prov = provider.clone();
-        let scale = opacity_scale.clone();
         let lp = left_pane.clone();
         let rp = right_pane.clone();
+        let ap_fn = active_pane_fn.clone();
+        let sb_root = sidebar.root.clone();
+        let ip_root = info_panel.root.clone();
+        let stat_bar = status_bar.clone();
+        let lpaned = left_paned.clone();
         let rb = refresh_both.clone();
         let badge = update_theme_badge.clone();
         let st = set_status.clone();
         prefs_btn.connect_clicked(move |_| {
             let c_snap = cfg.borrow().clone();
             let g_snap = gtk.borrow().clone();
+            let cur_path = ap_fn().state.borrow().path.to_string_lossy().to_string();
             let c_ref = cfg.clone();
             let g_ref = gtk.clone();
             let sd = sys_dark.clone();
             let pv = prov.clone();
-            let sc = scale.clone();
             let lp2 = lp.clone();
             let rp2 = rp.clone();
+            let sb2 = sb_root.clone();
+            let ip2 = ip_root.clone();
+            let stat2 = stat_bar.clone();
+            let lpaned2 = lpaned.clone();
             let rb2 = rb.clone();
             let b2 = badge.clone();
             let st2 = st.clone();
@@ -713,10 +725,18 @@ pub fn build_main_window(app: &Application) {
                 &win,
                 c_snap,
                 g_snap,
-                Rc::new(move |alpha, dirs_first, new_gtk| {
-                    c_ref.borrow_mut().bg_alpha = alpha;
-                    c_ref.borrow_mut().dirs_first = dirs_first;
-                    let _ = c_ref.borrow().save();
+                cur_path,
+                Rc::new(move |new_cfg, new_gtk| {
+                    let alpha = new_cfg.bg_alpha;
+                    let dirs_first = new_cfg.dirs_first;
+                    let show_hidden = new_cfg.show_hidden;
+                    sb2.set_visible(new_cfg.show_side_pane);
+                    ip2.set_visible(new_cfg.show_info_panel);
+                    stat2.set_visible(new_cfg.show_statusbar);
+                    lpaned2.set_position(new_cfg.splitter_pos);
+
+                    *c_ref.borrow_mut() = new_cfg;
+                    let _ = c_ref.borrow().save_profile();
 
                     let theme_name = new_gtk.theme_name.clone();
                     *g_ref.borrow_mut() = new_gtk;
@@ -725,25 +745,32 @@ pub fn build_main_window(app: &Application) {
                         .borrow()
                         .resolve_is_dark(ThemeMode::System, *sd.borrow());
                     theme::apply_theme(&pv, &g_ref.borrow(), is_dark, alpha);
-                    sc.set_value(alpha);
 
                     lp2.state.borrow_mut().dirs_first = dirs_first;
                     rp2.state.borrow_mut().dirs_first = dirs_first;
+                    lp2.state.borrow_mut().show_hidden = show_hidden;
+                    rp2.state.borrow_mut().show_hidden = show_hidden;
                     rb2();
                     b2();
-                    st2(format!("Applied GTK theme \"{}\"", theme_name));
+                    st2(format!(
+                        "Saved preferences & applied GTK theme \"{}\"",
+                        theme_name
+                    ));
                 }),
             );
         });
     }
 
-    // Window-wide keyboard shortcuts
+    // Window-wide keyboard shortcuts (Dolphin + upstream `main-win-ui.c` accelerators)
     let global_keys = EventControllerKey::new();
     {
         let ap = active_pane_fn.clone();
         let ts = toggle_split.clone();
         let sb = sidebar.root.clone();
+        let sb_obj = sidebar.clone();
+        let sb_cbs = sidebar_callbacks.clone();
         let ip = info_panel.root.clone();
+        let stat_bar = status_bar.clone();
         let t = terminal.clone();
         let h = history.clone();
         let rb = refresh_both.clone();
@@ -751,8 +778,11 @@ pub fn build_main_window(app: &Application) {
         let cfg = app_cfg.clone();
         let lp = left_pane.clone();
         let rp = right_pane.clone();
+        let win_nf = window.clone();
+        let home_dir = home.clone();
         global_keys.connect_key_pressed(move |_, key, _, mods| {
             let ctrl = mods.contains(gdk4::ModifierType::CONTROL_MASK);
+            let alt = mods.contains(gdk4::ModifierType::ALT_MASK);
             match key {
                 gdk4::Key::F3 => {
                     ts();
@@ -761,22 +791,116 @@ pub fn build_main_window(app: &Application) {
                 gdk4::Key::F4 => {
                     let next = !t.root.is_visible();
                     t.root.set_visible(next);
+                    #[cfg(not(feature = "vte-terminal"))]
+                    if next {
+                        t.focus_input();
+                    }
+                    return glib::Propagation::Stop;
+                }
+                gdk4::Key::F5 => {
+                    rb();
                     return glib::Propagation::Stop;
                 }
                 gdk4::Key::F9 => {
-                    sb.set_visible(!sb.is_visible());
+                    let next = !sb.is_visible();
+                    sb.set_visible(next);
+                    cfg.borrow_mut().show_side_pane = next;
+                    let _ = cfg.borrow().save_profile();
+                    return glib::Propagation::Stop;
+                }
+                gdk4::Key::F10 => {
+                    let dir = ap().state.borrow().path.clone();
+                    let h2 = h.clone();
+                    let r2 = rb.clone();
+                    let st2 = st.clone();
+                    dialogs::show_prompt_dialog(
+                        &win_nf,
+                        "New Folder",
+                        "Folder name",
+                        "New Folder",
+                        Rc::new(move |name| match vfs::create_dir(&dir, &name) {
+                            Ok(created) => {
+                                h2.borrow_mut().push(UndoAction::Created { path: created });
+                                r2();
+                                st2(format!("Created {}", name));
+                            }
+                            Err(e) => st2(e.to_string()),
+                        }),
+                    );
                     return glib::Propagation::Stop;
                 }
                 gdk4::Key::F11 => {
-                    ip.set_visible(!ip.is_visible());
+                    let next = !ip.is_visible();
+                    ip.set_visible(next);
+                    cfg.borrow_mut().show_info_panel = next;
+                    let _ = cfg.borrow().save_profile();
                     return glib::Propagation::Stop;
                 }
-                gdk4::Key::BackSpace if !ctrl => {
+                gdk4::Key::Back => {
+                    ap().go_back();
+                    return glib::Propagation::Stop;
+                }
+                gdk4::Key::Forward => {
+                    ap().go_forward();
+                    return glib::Propagation::Stop;
+                }
+                gdk4::Key::Left if alt => {
+                    ap().go_back();
+                    return glib::Propagation::Stop;
+                }
+                gdk4::Key::Right if alt => {
+                    ap().go_forward();
+                    return glib::Propagation::Stop;
+                }
+                gdk4::Key::Up if alt => {
                     ap().go_up();
+                    return glib::Propagation::Stop;
+                }
+                gdk4::Key::Home if alt => {
+                    let target = cfg
+                        .borrow()
+                        .home_path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_else(|| home_dir.clone());
+                    ap().navigate_to(target);
+                    return glib::Propagation::Stop;
+                }
+                gdk4::Key::BackSpace if !ctrl && !alt => {
+                    ap().go_up();
+                    return glib::Propagation::Stop;
+                }
+                gdk4::Key::r | gdk4::Key::R if ctrl => {
+                    rb();
                     return glib::Propagation::Stop;
                 }
                 gdk4::Key::l | gdk4::Key::L if ctrl => {
                     ap().edit_location();
+                    return glib::Propagation::Stop;
+                }
+                gdk4::Key::d | gdk4::Key::D if alt => {
+                    ap().edit_location();
+                    return glib::Propagation::Stop;
+                }
+                gdk4::Key::d | gdk4::Key::D if ctrl => {
+                    let cur = ap().state.borrow().path.clone();
+                    match bookmarks::add_bookmark(&cur) {
+                        Ok(true) => {
+                            sb_obj.populate_places(&sb_cbs);
+                            st(format!("Bookmarked {}", cur.display()));
+                        }
+                        Ok(false) => st("Folder is already bookmarked".into()),
+                        Err(e) => st(format!("Bookmark failed: {}", e)),
+                    }
+                    return glib::Propagation::Stop;
+                }
+                gdk4::Key::b | gdk4::Key::B if ctrl => {
+                    let next = !stat_bar.is_visible();
+                    stat_bar.set_visible(next);
+                    cfg.borrow_mut().show_statusbar = next;
+                    let _ = cfg.borrow().save_profile();
                     return glib::Propagation::Stop;
                 }
                 gdk4::Key::h | gdk4::Key::H if ctrl => {
@@ -784,11 +908,34 @@ pub fn build_main_window(app: &Application) {
                     cfg.borrow_mut().show_hidden = next;
                     lp.state.borrow_mut().show_hidden = next;
                     rp.state.borrow_mut().show_hidden = next;
+                    let _ = cfg.borrow().save_profile();
                     rb();
                     return glib::Propagation::Stop;
                 }
                 gdk4::Key::i | gdk4::Key::I if ctrl => {
                     ap().toggle_filter();
+                    return glib::Propagation::Stop;
+                }
+                gdk4::Key::e | gdk4::Key::E if ctrl => {
+                    ap().toggle_filter();
+                    return glib::Propagation::Stop;
+                }
+                gdk4::Key::_1 if ctrl => {
+                    let p = ap();
+                    p.state.borrow_mut().view_mode = ViewMode::Icons;
+                    p.refresh(true);
+                    return glib::Propagation::Stop;
+                }
+                gdk4::Key::_2 if ctrl => {
+                    let p = ap();
+                    p.state.borrow_mut().view_mode = ViewMode::Compact;
+                    p.refresh(true);
+                    return glib::Propagation::Stop;
+                }
+                gdk4::Key::_3 if ctrl => {
+                    let p = ap();
+                    p.state.borrow_mut().view_mode = ViewMode::Details;
+                    p.refresh(true);
                     return glib::Propagation::Stop;
                 }
                 gdk4::Key::z | gdk4::Key::Z if ctrl => {
@@ -808,7 +955,7 @@ pub fn build_main_window(app: &Application) {
                     }
                     return glib::Propagation::Stop;
                 }
-                gdk4::Key::slash if !ctrl => {
+                gdk4::Key::slash if !ctrl && !alt => {
                     ap().toggle_filter();
                     return glib::Propagation::Stop;
                 }

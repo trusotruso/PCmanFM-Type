@@ -13,16 +13,13 @@ import {
   Info,
   List,
   Menu,
-  Monitor,
-  Moon,
   PanelLeft,
   RefreshCw,
   SlidersHorizontal,
-  Sun,
   Terminal,
   Upload,
 } from 'lucide-react';
-import type { GtkSettings, ThemeMode, ViewMode } from '../types/fs';
+import type { GtkSettings, ViewMode } from '../types/fs';
 
 interface ToolbarProps {
   canGoBack: boolean;
@@ -50,11 +47,6 @@ interface ToolbarProps {
   onUploadClick: () => void;
   onOpenLocalFolder: () => void;
   onOpenPreferences: () => void;
-  opacity: number;
-  onOpacityChange: (value: number) => void;
-  themeMode: ThemeMode;
-  resolvedDark: boolean;
-  onCycleTheme: () => void;
   gtkSettings: GtkSettings;
   activeTitle: string;
 }
@@ -88,86 +80,24 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onUploadClick,
   onOpenLocalFolder,
   onOpenPreferences,
-  opacity,
-  onOpacityChange,
-  themeMode,
-  resolvedDark,
-  onCycleTheme,
   gtkSettings,
   activeTitle,
 }) => {
   const showLabels = gtkSettings.toolbarStyle === 'both-horiz';
-  const opacityPercent = Math.round(opacity * 100);
 
   return (
     <div className="fm-chrome border-b border-[var(--win-border)] select-none shrink-0">
-      {/* Slim native-style title bar */}
-      <div className="flex items-center justify-between gap-4 px-3 h-8 border-b border-[var(--win-border)]">
-        <div className="flex items-center gap-2 min-w-0">
-          <span className="font-semibold text-[13px] tracking-tight whitespace-nowrap shrink-0">
-            PCManFM
-          </span>
-          <span className="text-[12px] text-[var(--win-fg-muted)] truncate">
-            {activeTitle}
-          </span>
-        </div>
-
-        <div className="flex items-center gap-3 shrink-0">
-          {/* Background-only opacity slider */}
-          <label
-            className="flex items-center gap-2 text-[12px] text-[var(--win-fg-muted)] whitespace-nowrap shrink-0"
-            title="Window background opacity (keeps text & icons at 100%). Double-click label to reset."
-          >
-            <span
-              className="cursor-pointer hover:text-[var(--win-fg)] transition-colors"
-              onDoubleClick={() => onOpacityChange(1)}
-            >
-              Opacity
-            </span>
-            <input
-              type="range"
-              min={0.25}
-              max={1}
-              step={0.01}
-              value={opacity}
-              onChange={(e) => onOpacityChange(parseFloat(e.target.value))}
-              className="fm-slider w-20 sm:w-24"
-              aria-label="Window background opacity"
-            />
-            <span className="font-mono-tabular text-[11px] w-8 text-right text-[var(--win-fg)]">
-              {opacityPercent}%
-            </span>
-          </label>
-
-          <button
-            type="button"
-            onClick={onCycleTheme}
-            className={`${iconBtn} text-[var(--win-fg-muted)] hover:text-[var(--win-fg)] hover:bg-[var(--win-hover)]`}
-            title={`Theme: ${themeMode === 'system' ? `System (${resolvedDark ? 'dark' : 'light'})` : themeMode}`}
-            aria-label="Cycle theme mode"
-          >
-            {themeMode === 'system' ? (
-              <Monitor size={14} />
-            ) : resolvedDark ? (
-              <Moon size={14} />
-            ) : (
-              <Sun size={14} />
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={onOpenPreferences}
-            className={`${iconBtn} text-[var(--win-fg-muted)] hover:text-[var(--win-fg)] hover:bg-[var(--win-hover)]`}
-            title="Preferences & GTK Config"
-            aria-label="Preferences and GTK Config"
-          >
-            <SlidersHorizontal size={14} />
-          </button>
-        </div>
+      {/* Clean native title bar: window title and current path only */}
+      <div className="flex items-center gap-2 px-3 h-8 border-b border-[var(--win-border)] min-w-0">
+        <span className="font-semibold text-[13px] tracking-tight whitespace-nowrap shrink-0">
+          PCManFM
+        </span>
+        <span className="text-[12px] text-[var(--win-fg-muted)] truncate">
+          {activeTitle}
+        </span>
       </div>
 
-      {/* Main navigation & Dolphin feature toolbar */}
+      {/* Main navigation, opacity slider, and Preferences toolbar */}
       <div className="flex items-center justify-between gap-2 px-2 h-10 overflow-x-auto fm-scroll">
         <div className="flex items-center gap-0.5 shrink-0">
           <button
@@ -235,7 +165,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               onClick={() => onChangeViewMode('icons')}
               className={`h-6 w-6 inline-flex items-center justify-center rounded transition-colors cursor-pointer ${
                 viewMode === 'icons'
-                  ? 'bg-[var(--win-accent)] text-white'
+                  ? 'bg-[var(--win-accent)] text-[var(--win-accent-fg)]'
                   : 'text-[var(--win-fg-muted)] hover:text-[var(--win-fg)]'
               }`}
               title="Icons View (Ctrl+1)"
@@ -248,7 +178,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               onClick={() => onChangeViewMode('compact')}
               className={`h-6 w-6 inline-flex items-center justify-center rounded transition-colors cursor-pointer ${
                 viewMode === 'compact'
-                  ? 'bg-[var(--win-accent)] text-white'
+                  ? 'bg-[var(--win-accent)] text-[var(--win-accent-fg)]'
                   : 'text-[var(--win-fg-muted)] hover:text-[var(--win-fg)]'
               }`}
               title="Compact View (Ctrl+2)"
@@ -261,7 +191,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               onClick={() => onChangeViewMode('details')}
               className={`h-6 w-6 inline-flex items-center justify-center rounded transition-colors cursor-pointer ${
                 viewMode === 'details'
-                  ? 'bg-[var(--win-accent)] text-white'
+                  ? 'bg-[var(--win-accent)] text-[var(--win-accent-fg)]'
                   : 'text-[var(--win-fg-muted)] hover:text-[var(--win-fg)]'
               }`}
               title="Details View with inline tree (Ctrl+3)"
@@ -373,6 +303,18 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             aria-label="Toggle Information Panel"
           >
             <Info size={15} />
+          </button>
+
+          <div className="w-px h-4 bg-[var(--win-border)] mx-1 shrink-0" />
+
+          <button
+            type="button"
+            onClick={onOpenPreferences}
+            className={`${iconBtn} text-[var(--win-fg-muted)] hover:text-[var(--win-fg)] hover:bg-[var(--win-hover)]`}
+            title="Preferences & GTK Colors"
+            aria-label="Preferences and GTK Config"
+          >
+            <SlidersHorizontal size={14} />
           </button>
         </div>
       </div>

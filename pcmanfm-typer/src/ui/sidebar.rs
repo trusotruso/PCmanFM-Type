@@ -6,10 +6,13 @@ use gtk4::{
     Align, Box as GtkBox, Button, Image, Label, Orientation, ScrolledWindow, Separator,
 };
 
+use crate::bookmarks;
 use crate::kdeconnect::{self, KdeDevice};
 use crate::ui::icons::device_icon_name;
 use crate::vfs;
+use crate::volume_manager;
 
+#[derive(Clone)]
 pub struct SidebarCallbacks {
     pub on_navigate: Rc<dyn Fn(PathBuf)>,
     pub on_open_trash: Rc<dyn Fn()>,
@@ -135,6 +138,39 @@ impl Sidebar {
         let trash_cb = callbacks.on_open_trash.clone();
         trash_btn.connect_clicked(move |_| trash_cb());
         self.places_box.append(&trash_btn);
+
+        let volumes: Vec<_> = volume_manager::list_mounted_volumes()
+            .into_iter()
+            .filter(|v| v.root_path != std::path::Path::new("/"))
+            .collect();
+        if !volumes.is_empty() {
+            let sep = Separator::new(Orientation::Horizontal);
+            sep.set_margin_top(4);
+            sep.set_margin_bottom(2);
+            self.places_box.append(&sep);
+            for vol in volumes {
+                let btn = place_button(&vol.name, "drive-removable-media-symbolic");
+                let nav = callbacks.on_navigate.clone();
+                let target = vol.root_path.clone();
+                btn.connect_clicked(move |_| nav(target.clone()));
+                self.places_box.append(&btn);
+            }
+        }
+
+        let user_bookmarks = bookmarks::load_gtk_bookmarks();
+        if !user_bookmarks.is_empty() {
+            let sep = Separator::new(Orientation::Horizontal);
+            sep.set_margin_top(4);
+            sep.set_margin_bottom(2);
+            self.places_box.append(&sep);
+            for bm in user_bookmarks {
+                let btn = place_button(&bm.label, "folder-bookmark-symbolic");
+                let nav = callbacks.on_navigate.clone();
+                let target = bm.path.clone();
+                btn.connect_clicked(move |_| nav(target.clone()));
+                self.places_box.append(&btn);
+            }
+        }
     }
 
     pub fn populate_kde_devices(&self, devices: Vec<KdeDevice>, callbacks: &SidebarCallbacks) {

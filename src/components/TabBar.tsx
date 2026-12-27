@@ -9,6 +9,9 @@ interface TabBarProps {
   onSelectTab: (id: string) => void;
   onCloseTab: (id: string) => void;
   onNewTab: () => void;
+  alwaysShowTabs?: boolean;
+  hideTabClose?: boolean;
+  maxTabChars?: number;
 }
 
 export const TabBar: React.FC<TabBarProps> = ({
@@ -17,13 +20,26 @@ export const TabBar: React.FC<TabBarProps> = ({
   onSelectTab,
   onCloseTab,
   onNewTab,
+  alwaysShowTabs = true,
+  hideTabClose = false,
+  maxTabChars = 32,
 }) => {
+  if (!alwaysShowTabs && tabs.length <= 1) return null;
+
+  const truncateLabel = (text: string) =>
+    text.length > maxTabChars && maxTabChars > 3
+      ? `${text.slice(0, maxTabChars - 1)}…`
+      : text;
+
   return (
     <div className="fm-chrome flex items-center gap-0.5 px-2 h-8 border-b border-[var(--win-border)] overflow-x-auto fm-scroll shrink-0 select-none">
       {tabs.map((tab) => {
         const active = tab.id === activeTabId;
         const activePane = tab.activePaneId === 'left' ? tab.left : tab.right;
         const label = activePane.path === '/' ? '/' : basename(activePane.path);
+        const displayLabel = truncateLabel(
+          tab.splitView ? `${label} | ${basename(tab.right.path)}` : label
+        );
         const kde = isKdePath(activePane.path);
         const trash = isTrashPath(activePane.path);
 
@@ -37,7 +53,7 @@ export const TabBar: React.FC<TabBarProps> = ({
                 onCloseTab(tab.id);
               }
             }}
-            className={`group flex items-center gap-1.5 h-6.5 px-2.5 rounded-t-md text-[12px] max-w-[200px] min-w-[100px] cursor-pointer transition-colors shrink-0 border-b-2 ${
+            className={`group flex items-center gap-1.5 h-6.5 px-2.5 rounded-t-md text-[12px] max-w-[240px] min-w-[92px] cursor-pointer transition-colors shrink-0 border-b-2 ${
               active
                 ? 'bg-[var(--win-active)] text-[var(--win-fg)] border-[var(--win-accent)] font-semibold'
                 : 'text-[var(--win-fg-muted)] border-transparent hover:bg-[var(--win-hover)] hover:text-[var(--win-fg)]'
@@ -51,8 +67,8 @@ export const TabBar: React.FC<TabBarProps> = ({
             ) : (
               <Folder size={12} className="shrink-0 opacity-75" />
             )}
-            <span className="truncate flex-1">{tab.splitView ? `${label} | ${basename(tab.right.path)}` : label}</span>
-            {tabs.length > 1 && (
+            <span className="truncate flex-1">{displayLabel}</span>
+            {!hideTabClose && tabs.length > 1 && (
               <button
                 type="button"
                 onClick={(e) => {

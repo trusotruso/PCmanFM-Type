@@ -21,10 +21,11 @@ import {
   Trash2,
   Video,
 } from 'lucide-react';
-import type { FsNode, KdeDevice, SidebarMode } from '../types/fs';
+import type { FsNode, KdeDevice, PcmanfmPrefs, SidebarMode } from '../types/fs';
 import { TRASH_PATH } from '../utils/fsHelpers';
 
 interface SidebarProps {
+  width: number;
   mode: SidebarMode;
   onChangeMode: (mode: SidebarMode) => void;
   activePath: string;
@@ -37,6 +38,7 @@ interface SidebarProps {
   onPingDevice: (deviceId: string) => void;
   onDropFilesOnPath: (targetPath: string, sourcePaths: string[]) => void;
   onDropFilesOnDevice: (deviceId: string, sourcePaths: string[]) => void;
+  prefs?: PcmanfmPrefs;
 }
 
 const PLACES = [
@@ -64,6 +66,7 @@ function DeviceIcon({ type, size = 14 }: { type: KdeDevice['type']; size?: numbe
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
+  width,
   mode,
   onChangeMode,
   activePath,
@@ -76,7 +79,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onPingDevice,
   onDropFilesOnPath,
   onDropFilesOnDevice,
+  prefs,
 }) => {
+  const iconSz = prefs?.iconSizeSidePane ?? 14;
+  const visiblePlaces = PLACES.filter((item) => {
+    if (!prefs) return true;
+    if (item.path === '/home/user') return prefs.placesShowHome;
+    if (item.path === '/home/user/Desktop') return prefs.placesShowDesktop;
+    if (item.path === '/home/user/Projects') return prefs.placesShowProjects;
+    return true;
+  });
   const [expandedTree, setExpandedTree] = useState<string[]>([
     '/',
     '/home',
@@ -168,13 +180,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 toggleExpand(folder.path);
               }}
               className={`w-4 h-4 inline-flex items-center justify-center shrink-0 text-[var(--win-fg-muted)] ${
-                hasChildren ? 'visible hover:text-[var(--win-fg)]' : 'invisible'
+                hasChildren || !prefs?.hideEmptyExpanders
+                  ? 'visible hover:text-[var(--win-fg)]'
+                  : 'invisible'
               }`}
               aria-label={`Expand ${folder.name}`}
             >
               {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
             </button>
-            <Folder size={13} className="shrink-0 text-blue-600 dark:text-blue-400" fill="currentColor" fillOpacity={0.14} />
+            <Folder size={Math.max(12, iconSz - 1)} className="shrink-0 text-blue-600 dark:text-blue-400" fill="currentColor" fillOpacity={0.14} />
             <span className="truncate">{folder.name}</span>
           </div>
           {isExpanded && renderTree(folder.path, depth + 1)}
@@ -184,7 +198,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
   };
 
   return (
-    <aside className="fm-sidebar w-56 lg:w-60 shrink-0 border-r border-[var(--win-border)] flex flex-col min-h-0 select-none">
+    <aside
+      style={{ width: `${width}px` }}
+      className="fm-sidebar shrink-0 border-r border-[var(--win-border)] flex flex-col min-h-0 select-none"
+    >
       {/* PCManFM sidebar mode switcher: Places vs Directory Tree */}
       <div className="flex items-center gap-1 p-1.5 border-b border-[var(--win-border)] shrink-0">
         <button
@@ -221,7 +238,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 Places
               </div>
               <div className="space-y-0.5">
-                {PLACES.map((item) => {
+                {visiblePlaces.map((item) => {
                   const Icon = item.icon;
                   const active = activePath === item.path;
                   return (
@@ -241,7 +258,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       }`}
                     >
                       <Icon
-                        size={14}
+                        size={iconSz}
                         className={`shrink-0 ${
                           active ? 'text-[var(--win-accent)]' : 'text-[var(--win-fg-muted)]'
                         }`}
@@ -250,6 +267,31 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     </button>
                   );
                 })}
+                {(!prefs || prefs.placesShowRoot) && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('/')}
+                    onDragOver={(e) => handleDragOver(e, '/')}
+                    onDragLeave={() => setDragOverKey(null)}
+                    onDrop={(e) => handleDropPath(e, '/')}
+                    className={`w-full flex items-center gap-2 px-2 h-7 rounded-md text-[12px] transition-colors cursor-pointer ${
+                      dragOverKey === '/'
+                        ? 'bg-[var(--win-active-strong)] ring-1 ring-[var(--win-accent)]'
+                        : activePath === '/'
+                        ? 'bg-[var(--win-active)] text-[var(--win-fg)] font-semibold'
+                        : 'text-[var(--win-fg)] hover:bg-[var(--win-hover)]'
+                    }`}
+                  >
+                    <Folder
+                      size={iconSz}
+                      className={`shrink-0 ${
+                        activePath === '/' ? 'text-[var(--win-accent)]' : 'text-[var(--win-fg-muted)]'
+                      }`}
+                    />
+                    <span className="truncate">Filesystem</span>
+                  </button>
+                )}
+                {(!prefs || prefs.placesShowTrash) && (
                 <button
                   type="button"
                   onClick={() => onNavigate(TRASH_PATH)}
@@ -266,7 +308,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 >
                   <span className="flex items-center gap-2 min-w-0">
                     <Trash2
-                      size={14}
+                      size={iconSz}
                       className={`shrink-0 ${
                         activePath === TRASH_PATH
                           ? 'text-[var(--win-accent)]'
@@ -281,10 +323,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     </span>
                   )}
                 </button>
+                )}
               </div>
             </div>
 
             {/* KDE Connect section */}
+            {(!prefs || prefs.placesShowKdeConnect) && (
             <div>
               <div className="px-2 pb-1 flex items-center justify-between text-[11px] font-semibold text-[var(--win-fg-muted)]">
                 <span>KDE Connect</span>
@@ -377,6 +421,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 Drop files on a device to send via KDE Connect.
               </p>
             </div>
+            )}
           </>
         ) : (
           <div>

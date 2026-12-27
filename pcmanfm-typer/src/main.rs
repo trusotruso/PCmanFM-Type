@@ -1,11 +1,15 @@
-mod config;
+mod app_config;
+mod bookmarks;
+mod connect_server;
 mod error;
 mod history;
 mod kdeconnect;
+mod tab_page;
 mod theme;
 mod typeahead;
 mod ui;
 mod vfs;
+mod volume_manager;
 
 use gtk4::prelude::*;
 use gtk4::Application;

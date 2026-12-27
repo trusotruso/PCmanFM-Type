@@ -1,7 +1,7 @@
 import type { FsNode, KdeDevice } from '../types/fs';
 import { BLOOD_SOURCE_FILES } from './bloodSourceFiles';
 import { RUST_TYPER_FILES } from './rustSourceFiles';
-import { DEFAULT_GTK_INI } from '../utils/gtkConfig';
+import { DEFAULT_GTK_CSS, DEFAULT_GTK_INI } from '../utils/gtkConfig';
 import { detectMimeCategory, joinPath, parentPath } from '../utils/fsHelpers';
 
 const NOW = Date.now();
@@ -159,9 +159,19 @@ export GDK_BACKEND=wayland,x11
     content: DEFAULT_GTK_INI,
   });
 
+  addFile(fs, '/home/user/.config/gtk-3.0/gtk.css', {
+    modifiedOffset: 22 * 60_000,
+    content: DEFAULT_GTK_CSS,
+  });
+
   addFile(fs, '/home/user/.config/gtk-4.0/settings.ini', {
     modifiedOffset: 18 * 60_000,
     content: DEFAULT_GTK_INI,
+  });
+
+  addFile(fs, '/home/user/.config/gtk-4.0/gtk.css', {
+    modifiedOffset: 18 * 60_000,
+    content: DEFAULT_GTK_CSS,
   });
 
   addFile(fs, '/home/user/.config/pcmanfm/default.conf', {

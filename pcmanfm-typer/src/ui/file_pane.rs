@@ -11,7 +11,7 @@ use gtk4::{
     Separator,
 };
 
-use crate::config::ViewMode;
+use crate::app_config::ViewMode;
 use crate::kdeconnect::{self, KdeDevice};
 use crate::typeahead::TypeAheadState;
 use crate::ui::breadcrumb::BreadcrumbBar;
@@ -271,6 +271,7 @@ impl FilePane {
     }
 
     pub fn navigate_to(&self, path: PathBuf) {
+        let folder_cfg = crate::app_config::FmAppConfig::get_config_for_path(&path);
         let mut st = self.state.borrow_mut();
         st.is_trash = false;
         if st.path != path {
@@ -280,6 +281,28 @@ impl FilePane {
             st.history_idx = idx;
         }
         st.path = path;
+        if let Some(fc) = folder_cfg {
+            if let Some(vm) = fc.view_mode {
+                st.view_mode = vm;
+            }
+            if let Some(sh) = fc.show_hidden {
+                st.show_hidden = sh;
+            }
+            if let Some(sb) = fc.sort_by.as_deref() {
+                st.sort_field = match sb.trim().to_lowercase().as_str() {
+                    "size" => SortField::Size,
+                    "mtime" | "modified" => SortField::Modified,
+                    "type" | "ext" => SortField::Type,
+                    _ => SortField::Name,
+                };
+            }
+            if let Some(sd) = fc.sort_type.as_deref() {
+                st.sort_dir = match sd.trim().to_lowercase().as_str() {
+                    "descending" | "desc" => SortDir::Desc,
+                    _ => SortDir::Asc,
+                };
+            }
+        }
         st.selected_path = None;
         st.filter_text.clear();
         drop(st);

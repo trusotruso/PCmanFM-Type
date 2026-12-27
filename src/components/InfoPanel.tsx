@@ -21,6 +21,7 @@ import {
 import { FileIcon } from './FileIcon';
 
 interface InfoPanelProps {
+  width: number;
   selectedNodes: FsNode[];
   currentPath: string;
   fsMap: Record<string, FsNode>;
@@ -34,6 +35,7 @@ interface InfoPanelProps {
 }
 
 export const InfoPanel: React.FC<InfoPanelProps> = ({
+  width,
   selectedNodes,
   currentPath,
   fsMap,
@@ -55,7 +57,10 @@ export const InfoPanel: React.FC<InfoPanelProps> = ({
   const onlineDevices = devices.filter((d) => d.online);
 
   return (
-    <aside className="fm-sidebar w-64 lg:w-72 shrink-0 border-l border-[var(--win-border)] flex flex-col min-h-0">
+    <aside
+      style={{ width: `${width}px` }}
+      className="fm-sidebar shrink-0 border-l border-[var(--win-border)] flex flex-col min-h-0"
+    >
       <div className="flex items-center justify-between px-3 h-8 border-b border-[var(--win-border)] shrink-0">
         <span className="text-[12px] font-semibold">Information</span>
         <button
@@ -138,7 +143,7 @@ export const InfoPanel: React.FC<InfoPanelProps> = ({
               <button
                 type="button"
                 onClick={() => onOpenNode(single)}
-                className="w-full inline-flex items-center justify-center gap-1.5 h-7.5 rounded-md bg-[var(--win-accent)] hover:bg-[var(--win-accent-hover)] text-white text-[12px] font-medium cursor-pointer transition-colors"
+                className="w-full inline-flex items-center justify-center gap-1.5 h-7.5 rounded-md bg-[var(--win-accent)] hover:bg-[var(--win-accent-hover)] text-[var(--win-accent-fg)] text-[12px] font-medium cursor-pointer transition-colors"
               >
                 <ExternalLink size={13} />
                 {single.kind === 'folder' ? 'Open Folder' : 'Open / Preview'}

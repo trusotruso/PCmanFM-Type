@@ -9,7 +9,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { FsNode, PaneState, SortField } from '../types/fs';
+import type { FsNode, PaneState, PcmanfmPrefs, SortField } from '../types/fs';
 import {
   formatBytes,
   formatDate,
@@ -47,6 +47,7 @@ interface FilePaneProps {
   onEmptyTrash: () => void;
   onRestoreSelected: () => void;
   cutPaths: Set<string>;
+  prefs?: PcmanfmPrefs;
 }
 
 interface FlatRow {
@@ -79,6 +80,7 @@ export const FilePane: React.FC<FilePaneProps> = ({
   onEmptyTrash,
   onRestoreSelected,
   cutPaths,
+  prefs,
 }) => {
   const paneRef = useRef<HTMLDivElement>(null);
   const filterRef = useRef<HTMLInputElement>(null);
@@ -117,10 +119,20 @@ export const FilePane: React.FC<FilePaneProps> = ({
     }
   }, [pane.renamingPath, fsMap]);
 
+  const hideBackups = (prefs?.hideBackupFiles ?? true) && !showHidden;
+  const shadowHidden = prefs?.shadowHidden ?? true;
+  const singleClick = prefs?.singleClick ?? false;
+  const showThumbnails = prefs?.showThumbnails ?? true;
+  const smallIconPx = Math.max(13, Math.min(22, Math.round((prefs?.iconSizeSmall ?? 20) * 0.78)));
+  const bigIconPx = Math.max(24, Math.min(56, Math.round((prefs?.iconSizeBig ?? 48) * 0.72)));
+  const typeAheadEnabled = prefs?.typeAheadEnabled ?? true;
+  const typeAheadTimeoutMs = prefs?.typeAheadTimeoutMs ?? 800;
+
   const directNodes = useMemo(() => {
-    const children = getChildrenOf(fsMap, pane.path, showHidden, pane.filterText);
+    const raw = getChildrenOf(fsMap, pane.path, showHidden, pane.filterText);
+    const children = hideBackups ? raw.filter((n) => !n.name.endsWith('~')) : raw;
     return sortNodes(children, pane.sortField, pane.sortDir, dirsFirst);
-  }, [fsMap, pane.path, showHidden, pane.filterText, pane.sortField, pane.sortDir, dirsFirst]);
+  }, [fsMap, pane.path, showHidden, hideBackups, pane.filterText, pane.sortField, pane.sortDir, dirsFirst]);
 
   // Flatten details tree when folders are expanded inline (Dolphin feature)
   const flatRows: FlatRow[] = useMemo(() => {
@@ -133,19 +145,16 @@ export const FilePane: React.FC<FilePaneProps> = ({
       for (const node of nodes) {
         out.push({ node, depth });
         if (node.kind === 'folder' && expandedSet.has(node.path) && depth < 5) {
-          const kids = sortNodes(
-            getChildrenOf(fsMap, node.path, showHidden, pane.filterText),
-            pane.sortField,
-            pane.sortDir,
-            dirsFirst
-          );
+          const rawKids = getChildrenOf(fsMap, node.path, showHidden, pane.filterText);
+          const filteredKids = hideBackups ? rawKids.filter((n) => !n.name.endsWith('~')) : rawKids;
+          const kids = sortNodes(filteredKids, pane.sortField, pane.sortDir, dirsFirst);
           walk(kids, depth + 1);
         }
       }
     };
     walk(directNodes, 0);
     return out;
-  }, [directNodes, fsMap, pane.expandedFolders, pane.filterText, pane.sortDir, pane.sortField, pane.viewMode, showHidden, dirsFirst]);
+  }, [directNodes, fsMap, pane.expandedFolders, pane.filterText, pane.sortDir, pane.sortField, pane.viewMode, showHidden, hideBackups, dirsFirst]);
 
   const selectedSet = useMemo(() => new Set(pane.selectedPaths), [pane.selectedPaths]);
   const inTrash = isTrashPath(pane.path);
@@ -183,6 +192,9 @@ export const FilePane: React.FC<FilePaneProps> = ({
     }
 
     onSelect([node.path], node.path);
+    if (singleClick) {
+      onOpenNode(node);
+    }
   };
 
   const handlePaneKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -229,6 +241,7 @@ export const FilePane: React.FC<FilePaneProps> = ({
 
     // Windows-style type-ahead jump: printable single key WITHOUT modifiers
     if (
+      typeAheadEnabled &&
       e.key.length === 1 &&
       !e.ctrlKey &&
       !e.metaKey &&
@@ -250,7 +263,7 @@ export const FilePane: React.FC<FilePaneProps> = ({
         typeAheadRef.current.prefix,
         typeAheadRef.current.lastTime,
         now,
-        800
+        typeAheadTimeoutMs
       );
 
       typeAheadRef.current = { prefix: res.nextPrefix, lastTime: res.lastTime };
@@ -261,7 +274,7 @@ export const FilePane: React.FC<FilePaneProps> = ({
         jumpTimerRef.current = window.setTimeout(() => {
           setJumpIndicator('');
           typeAheadRef.current.prefix = '';
-        }, 850);
+        }, typeAheadTimeoutMs + 50);
       }
 
       if (res.matchedPath) {
@@ -487,6 +500,7 @@ export const FilePane: React.FC<FilePaneProps> = ({
                 const selected = selectedSet.has(node.path);
                 const isExpanded = pane.expandedFolders.includes(node.path);
                 const isCut = cutPaths.has(node.path);
+                const isHiddenEntry = Boolean(node.hidden || node.name.startsWith('.'));
                 const isDropTarget = node.kind === 'folder' && dragOverPath === node.path;
 
                 return (
@@ -510,7 +524,9 @@ export const FilePane: React.FC<FilePaneProps> = ({
                       if (node.kind === 'folder') handlePaneDrop(e, node.path);
                     }}
                     onClick={(e) => handleItemClick(e, node)}
-                    onDoubleClick={() => onOpenNode(node)}
+                    onDoubleClick={() => {
+                      if (!singleClick) onOpenNode(node);
+                    }}
                     onContextMenu={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
@@ -523,7 +539,7 @@ export const FilePane: React.FC<FilePaneProps> = ({
                         : selected
                         ? 'bg-[var(--win-active)] text-[var(--win-fg)]'
                         : 'hover:bg-[var(--win-hover)]'
-                    } ${isCut ? 'opacity-50' : ''}`}
+                    } ${isCut ? 'opacity-50' : isHiddenEntry && shadowHidden ? 'opacity-55' : ''}`}
                   >
                     <td className="pl-2 pr-2 py-0.5">
                       <div
@@ -536,7 +552,7 @@ export const FilePane: React.FC<FilePaneProps> = ({
                           onClick={(e) => handleItemClick(e, node, true)}
                           className={`w-3.5 h-3.5 rounded-[3px] border flex items-center justify-center shrink-0 transition-opacity cursor-pointer ${
                             selected
-                              ? 'opacity-100 bg-[var(--win-accent)] border-[var(--win-accent)] text-white'
+                              ? 'opacity-100 bg-[var(--win-accent)] border-[var(--win-accent)] text-[var(--win-accent-fg)]'
                               : 'opacity-0 group-hover:opacity-100 border-[var(--win-border-strong)] bg-transparent'
                           }`}
                           aria-label={`Select ${node.name}`}
@@ -561,7 +577,7 @@ export const FilePane: React.FC<FilePaneProps> = ({
                           <span className="w-4 shrink-0" />
                         )}
 
-                        <FileIcon mime={node.mime} name={node.name} size={15} expanded={isExpanded} />
+                        <FileIcon mime={node.mime} name={node.name} size={smallIconPx} expanded={isExpanded} />
 
                         {pane.renamingPath === node.path ? (
                           renderInlineRename(node)
@@ -571,13 +587,13 @@ export const FilePane: React.FC<FilePaneProps> = ({
                       </div>
                     </td>
                     <td className="px-2 text-right font-mono-tabular text-[11.5px] text-[var(--win-fg-muted)] whitespace-nowrap">
-                      {node.kind === 'folder' ? '—' : formatBytes(node.size)}
+                      {node.kind === 'folder' ? '—' : formatBytes(node.size, prefs?.siUnits)}
                     </td>
                     <td className="px-2 text-[11.5px] text-[var(--win-fg-muted)] truncate whitespace-nowrap">
                       {mimeLabel(node)}
                     </td>
                     <td className="pl-2 pr-3 text-right font-mono-tabular text-[11.5px] text-[var(--win-fg-muted)] whitespace-nowrap">
-                      {formatDate(node.modified)}
+                      {formatDate(node.modified, prefs?.isoDateFormat)}
                     </td>
                   </tr>
                 );
@@ -589,6 +605,7 @@ export const FilePane: React.FC<FilePaneProps> = ({
             {flatRows.map(({ node }) => {
               const selected = selectedSet.has(node.path);
               const isCut = cutPaths.has(node.path);
+              const isHiddenEntry = Boolean(node.hidden || node.name.startsWith('.'));
               return (
                 <div
                   key={node.path}
@@ -607,7 +624,9 @@ export const FilePane: React.FC<FilePaneProps> = ({
                     if (node.kind === 'folder') handlePaneDrop(e, node.path);
                   }}
                   onClick={(e) => handleItemClick(e, node)}
-                  onDoubleClick={() => onOpenNode(node)}
+                  onDoubleClick={() => {
+                    if (!singleClick) onOpenNode(node);
+                  }}
                   onContextMenu={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
@@ -618,9 +637,9 @@ export const FilePane: React.FC<FilePaneProps> = ({
                     selected
                       ? 'bg-[var(--win-active)] ring-1 ring-[var(--win-accent)]/40'
                       : 'hover:bg-[var(--win-hover)]'
-                  } ${isCut ? 'opacity-50' : ''}`}
+                  } ${isCut ? 'opacity-50' : isHiddenEntry && shadowHidden ? 'opacity-55' : ''}`}
                 >
-                  <FileIcon mime={node.mime} name={node.name} size={15} />
+                  <FileIcon mime={node.mime} name={node.name} size={smallIconPx} />
                   {pane.renamingPath === node.path ? (
                     renderInlineRename(node)
                   ) : (
@@ -636,6 +655,7 @@ export const FilePane: React.FC<FilePaneProps> = ({
             {flatRows.map(({ node }) => {
               const selected = selectedSet.has(node.path);
               const isCut = cutPaths.has(node.path);
+              const isHiddenEntry = Boolean(node.hidden || node.name.startsWith('.'));
               return (
                 <div
                   key={node.path}
@@ -654,7 +674,9 @@ export const FilePane: React.FC<FilePaneProps> = ({
                     if (node.kind === 'folder') handlePaneDrop(e, node.path);
                   }}
                   onClick={(e) => handleItemClick(e, node)}
-                  onDoubleClick={() => onOpenNode(node)}
+                  onDoubleClick={() => {
+                    if (!singleClick) onOpenNode(node);
+                  }}
                   onContextMenu={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
@@ -665,14 +687,14 @@ export const FilePane: React.FC<FilePaneProps> = ({
                     selected
                       ? 'bg-[var(--win-active)] ring-1 ring-[var(--win-accent)]/50'
                       : 'hover:bg-[var(--win-hover)]'
-                  } ${isCut ? 'opacity-50' : ''}`}
+                  } ${isCut ? 'opacity-50' : isHiddenEntry && shadowHidden ? 'opacity-55' : ''}`}
                 >
                   <button
                     type="button"
                     onClick={(e) => handleItemClick(e, node, true)}
                     className={`absolute top-1.5 left-1.5 w-3.5 h-3.5 rounded-[3px] border flex items-center justify-center transition-opacity cursor-pointer ${
                       selected
-                        ? 'opacity-100 bg-[var(--win-accent)] border-[var(--win-accent)] text-white'
+                        ? 'opacity-100 bg-[var(--win-accent)] border-[var(--win-accent)] text-[var(--win-accent-fg)]'
                         : 'opacity-0 group-hover:opacity-100 border-[var(--win-border-strong)] bg-[rgb(var(--win-surface-rgb))]'
                     }`}
                     aria-label={`Select ${node.name}`}
@@ -680,7 +702,7 @@ export const FilePane: React.FC<FilePaneProps> = ({
                     {selected && <Check size={10} strokeWidth={3} />}
                   </button>
 
-                  {node.imageUrl ? (
+                  {showThumbnails && node.imageUrl ? (
                     <div className="w-16 h-12 rounded overflow-hidden border border-[var(--win-border)] mb-1.5 bg-[var(--win-hover)] flex items-center justify-center">
                       <img
                         src={node.imageUrl}
@@ -691,7 +713,7 @@ export const FilePane: React.FC<FilePaneProps> = ({
                     </div>
                   ) : (
                     <div className="h-12 flex items-center justify-center mb-1.5">
-                      <FileIcon mime={node.mime} name={node.name} size={34} />
+                      <FileIcon mime={node.mime} name={node.name} size={bigIconPx} />
                     </div>
                   )}
 
