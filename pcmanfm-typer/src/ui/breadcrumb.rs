@@ -98,12 +98,8 @@ impl BreadcrumbBar {
 
         let mut acc = PathBuf::new();
         let components: Vec<Component<'_>> = path.components().collect();
+        let last_idx = components.len().saturating_sub(1);
         for (i, comp) in components.iter().enumerate() {
-            if i > 1 {
-                let sep = Image::from_icon_name("go-next-symbolic");
-                sep.add_css_class("typer-muted");
-                self.segments_box.append(&sep);
-            }
             acc.push(comp.as_os_str());
             let label = match comp {
                 Component::RootDir => "/".to_string(),
@@ -111,6 +107,9 @@ impl BreadcrumbBar {
             };
             let btn = Button::with_label(&label);
             btn.add_css_class("flat");
+            if i == last_idx {
+                btn.add_css_class("typer-crumb-current");
+            }
             let target = acc.clone();
             let nav = on_navigate.clone();
             btn.connect_clicked(move |_| nav(target.clone()));

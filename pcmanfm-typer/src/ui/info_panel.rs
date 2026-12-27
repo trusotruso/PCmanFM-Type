@@ -72,6 +72,7 @@ impl InfoPanel {
         on_open: Rc<dyn Fn(PathBuf)>,
         on_trash: Rc<dyn Fn(PathBuf)>,
         on_status: Rc<dyn Fn(String)>,
+        on_error: Rc<dyn Fn(String, String)>,
     ) {
         self.clear();
 
@@ -144,9 +145,21 @@ impl InfoPanel {
                     let dev_clone = (*dev).clone();
                     let path = entry.path.clone();
                     let status = on_status.clone();
-                    btn.connect_clicked(move |_| match kdeconnect::share_file(&dev_clone, &path) {
-                        Ok(()) => status(format!("Sent to {}", dev_clone.name)),
-                        Err(e) => status(format!("Send failed: {}", e)),
+                    let err_cb = on_error.clone();
+                    btn.connect_clicked(move |_| {
+                        let dname = dev_clone.name.clone();
+                        let st = status.clone();
+                        let er = err_cb.clone();
+                        st(format!("Sending to {}…", dname));
+                        kdeconnect::share_file_async(dev_clone.clone(), path.clone(), move |res| {
+                            match res {
+                                Ok(()) => st(format!("Sent to {}", dname)),
+                                Err(e) => {
+                                    st("Ready".into());
+                                    er("Send Failed".into(), format!("{}: {}", dname, e));
+                                }
+                            }
+                        });
                     });
                     self.body.append(&btn);
                 }

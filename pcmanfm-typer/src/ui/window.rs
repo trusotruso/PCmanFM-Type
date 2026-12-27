@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use gio::prelude::*;
 use gio::{Menu, SimpleAction};
 use gtk4::prelude::*;
 use gtk4::{
@@ -104,7 +105,7 @@ pub fn build_main_window(app: &Application) {
         let cfg = app_cfg.borrow();
         let gtk = gtk_cfg.borrow();
         let is_dark = gtk.resolve_is_dark(cfg.theme_mode, *system_dark.borrow());
-        theme::apply_theme(&provider, &gtk, is_dark, cfg.bg_alpha);
+        theme::apply_theme(&provider, &gtk, cfg.theme_mode, is_dark, cfg.bg_alpha);
     }
 
     let window = ApplicationWindow::builder()
@@ -144,6 +145,12 @@ pub fn build_main_window(app: &Application) {
         let lbl = status_lbl.clone();
         Rc::new(move |msg: String| lbl.set_text(&msg))
     };
+    let show_error: Rc<dyn Fn(String, String)> = {
+        let win = window.clone();
+        Rc::new(move |title: String, msg: String| {
+            dialogs::show_error_dialog(&win, &title, &msg);
+        })
+    };
 
     // 2. Classic PCManFM Toolbar
     let toolbar = GtkBox::new(Orientation::Horizontal, 3);
@@ -156,10 +163,6 @@ pub fn build_main_window(app: &Application) {
     let new_tab_btn = Button::from_icon_name("tab-new-symbolic");
     new_tab_btn.add_css_class("flat");
     new_tab_btn.set_tooltip_text(Some("New Tab (Ctrl+T)"));
-
-    let sidebar_btn = Button::from_icon_name("sidebar-show-symbolic");
-    sidebar_btn.add_css_class("flat");
-    sidebar_btn.set_tooltip_text(Some("Toggle Side Pane (F9)"));
 
     let back_btn = Button::from_icon_name("go-previous-symbolic");
     back_btn.add_css_class("flat");
@@ -221,14 +224,6 @@ pub fn build_main_window(app: &Application) {
     term_btn.add_css_class("flat");
     term_btn.set_tooltip_text(Some("Terminal Drawer (F4)"));
 
-    let info_btn = Button::from_icon_name("dialog-information-symbolic");
-    info_btn.add_css_class("flat");
-    info_btn.set_tooltip_text(Some("Information Panel (F11)"));
-
-    let connect_btn = Button::from_icon_name("network-server-symbolic");
-    connect_btn.add_css_class("flat");
-    connect_btn.set_tooltip_text(Some("Connect to Server (SFTP / FTP / WebDAV)"));
-
     let spacer = GtkBox::new(Orientation::Horizontal, 0);
     spacer.set_hexpand(true);
 
@@ -237,7 +232,6 @@ pub fn build_main_window(app: &Application) {
     prefs_btn.set_tooltip_text(Some("Preferences"));
 
     toolbar.append(&new_tab_btn);
-    toolbar.append(&sidebar_btn);
     toolbar.append(&Separator::new(Orientation::Vertical));
     toolbar.append(&back_btn);
     toolbar.append(&fwd_btn);
@@ -252,8 +246,6 @@ pub fn build_main_window(app: &Application) {
     toolbar.append(&filter_btn);
     toolbar.append(&split_btn);
     toolbar.append(&term_btn);
-    toolbar.append(&info_btn);
-    toolbar.append(&connect_btn);
     toolbar.append(&Separator::new(Orientation::Vertical));
     toolbar.append(&prefs_btn);
     root.append(&toolbar);
@@ -315,6 +307,7 @@ pub fn build_main_window(app: &Application) {
     let sync_window_summary: Rc<dyn Fn()> = {
         let at = active_tab_fn.clone();
         let win = window.clone();
+        let slbl = status_lbl.clone();
         let clbl = count_lbl.clone();
         let rb_tabs = rebuild_tabs_slot.clone();
         let term = term_slot.clone();
@@ -324,39 +317,68 @@ pub fn build_main_window(app: &Application) {
         Rc::new(move || {
             let tab = at();
             let pane = tab.active_pane();
-            let folder_name = pane
-                .state
-                .borrow()
-                .path
+            let (cur_path, show_hidden, cur_view) = {
+                let st = pane.state.borrow();
+                (st.path.clone(), st.show_hidden, st.view_mode)
+            };
+            let folder_name = cur_path
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| "/".to_string());
             win.set_title(Some(&format!("{} — PCManFM", folder_name)));
 
-            let n_items = vfs::list_dir(
-                &pane.state.borrow().path,
-                pane.state.borrow().show_hidden,
-                &pane.state.borrow().filter_text,
-                pane.state.borrow().sort_field,
-                pane.state.borrow().sort_dir,
-                pane.state.borrow().dirs_first,
-            )
-            .map(|v| v.len())
-            .unwrap_or(0);
-            clbl.set_text(&format!(
-                "{} {}",
-                n_items,
-                if n_items == 1 { "item" } else { "items" }
-            ));
+            let (mut visible_n, mut hidden_n) = (0usize, 0usize);
+            if let Ok(iter) = std::fs::read_dir(&cur_path) {
+                for ent in iter.flatten() {
+                    let is_dot = ent.file_name().to_string_lossy().starts_with('.');
+                    if is_dot {
+                        hidden_n += 1;
+                        if show_hidden {
+                            visible_n += 1;
+                        }
+                    } else {
+                        visible_n += 1;
+                    }
+                }
+            }
+            if hidden_n > 0 && !show_hidden {
+                slbl.set_text(&format!("{} item(s) ({} hidden)", visible_n, hidden_n));
+            } else {
+                slbl.set_text(&format!("{} item(s)", visible_n));
+            }
 
-            match pane.state.borrow().view_mode {
+            let fs_text = gio::File::for_path(&cur_path)
+                .query_filesystem_info(
+                    "filesystem::free,filesystem::size",
+                    gio::Cancellable::NONE,
+                )
+                .ok()
+                .and_then(|info| {
+                    if info.has_attribute("filesystem::free")
+                        && info.has_attribute("filesystem::size")
+                    {
+                        let free = info.attribute_uint64("filesystem::free");
+                        let total = info.attribute_uint64("filesystem::size");
+                        Some(format!(
+                            "Free space: {} (Total: {})",
+                            vfs::format_bytes(free),
+                            vfs::format_bytes(total)
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_default();
+            clbl.set_text(&fs_text);
+
+            match cur_view {
                 ViewMode::Icons => ibtn.set_active(true),
                 ViewMode::Compact => cbtn.set_active(true),
                 ViewMode::Details => dbtn.set_active(true),
             }
 
             if let Some(t) = term.borrow().as_ref() {
-                t.set_cwd(&pane.state.borrow().path);
+                t.set_cwd(&cur_path);
             }
             if let Some(cb) = rb_tabs.borrow().as_ref() {
                 cb();
@@ -387,6 +409,7 @@ pub fn build_main_window(app: &Application) {
         let clip_ref = clipboard.clone();
         let win_ref = window.clone();
         let status_ref = set_status.clone();
+        let err_ref = show_error.clone();
         let rb_ref = refresh_active.clone();
         let rb_tabs_slot = rebuild_tabs_slot.clone();
         let sync_ref = sync_window_summary.clone();
@@ -427,17 +450,22 @@ pub fn build_main_window(app: &Application) {
 
                 let ip = ip_slot.clone();
                 let status_sel = status_ref.clone();
+                let err_sel = err_ref.clone();
                 let hist_tr = hist_ref.clone();
                 let rb_tr = rb_ref.clone();
                 let status_tr = status_ref.clone();
+                let err_tr = err_ref.clone();
                 let rb_rs = rb_ref.clone();
                 let status_rs = status_ref.clone();
+                let err_rs = err_ref.clone();
                 let rb_dp = rb_ref.clone();
                 let status_dp = status_ref.clone();
+                let err_dp = err_ref.clone();
                 let win_ren = win_ref.clone();
                 let hist_ren = hist_ref.clone();
                 let rb_ren = rb_ref.clone();
                 let status_ren = status_ref.clone();
+                let err_ren = err_ref.clone();
                 let clip_cp = clip_ref.clone();
                 let status_cp = status_ref.clone();
                 let clip_ct = clip_ref.clone();
@@ -446,12 +474,15 @@ pub fn build_main_window(app: &Application) {
                 let hist_pa = hist_ref.clone();
                 let rb_pa = rb_ref.clone();
                 let status_pa = status_ref.clone();
+                let err_pa = err_ref.clone();
                 let win_pr = win_ref.clone();
                 let rb_pr = rb_ref.clone();
                 let win_nf = win_ref.clone();
                 let hist_nf = hist_ref.clone();
                 let rb_nf = rb_ref.clone();
                 let status_nf = status_ref.clone();
+                let err_nf = err_ref.clone();
+                let err_open = err_ref.clone();
 
                 PaneCallbacks {
                     on_focus: Rc::new(move || {
@@ -469,12 +500,16 @@ pub fn build_main_window(app: &Application) {
                     }),
                     on_selection_changed: Rc::new(move |entry_opt| {
                         if let Some(info) = ip.borrow().as_ref() {
+                            if !info.root.is_visible() {
+                                return;
+                            }
                             match entry_opt {
                                 Some(entry) => {
                                     let devs = kdeconnect::list_devices();
                                     let lp_r = lp_open.clone();
                                     let rp_r = rp_open.clone();
                                     let al_r = al_open.clone();
+                                    let err_o = err_sel.clone();
                                     let open_cb: Rc<dyn Fn(PathBuf)> = Rc::new(move |path| {
                                         if path.is_dir() {
                                             let active = if *al_r.borrow() {
@@ -485,16 +520,18 @@ pub fn build_main_window(app: &Application) {
                                             if let Some(p) = active {
                                                 p.navigate_to(path);
                                             }
-                                        } else {
-                                            let _ =
-                                                std::process::Command::new("xdg-open").arg(&path).spawn();
+                                        } else if let Err(e) =
+                                            std::process::Command::new("xdg-open").arg(&path).spawn()
+                                        {
+                                            err_o("Open File Failed".into(), e.to_string());
                                         }
                                     });
                                     let status_t = status_sel.clone();
+                                    let err_t = err_sel.clone();
                                     let trash_cb: Rc<dyn Fn(PathBuf)> = Rc::new(move |path| {
                                         match vfs::move_to_trash(&path) {
                                             Ok(_) => status_t("Moved to Trash".into()),
-                                            Err(e) => status_t(e.to_string()),
+                                            Err(e) => err_t("Trash Failed".into(), e.to_string()),
                                         }
                                     });
                                     info.show_entry(
@@ -503,14 +540,17 @@ pub fn build_main_window(app: &Application) {
                                         open_cb,
                                         trash_cb,
                                         status_sel.clone(),
+                                        err_sel.clone(),
                                     );
                                 }
                                 None => info.show_empty(),
                             }
                         }
                     }),
-                    on_open_file: Rc::new(|path| {
-                        let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
+                    on_open_file: Rc::new(move |path| {
+                        if let Err(e) = std::process::Command::new("xdg-open").arg(&path).spawn() {
+                            err_open("Open File Failed".into(), e.to_string());
+                        }
                     }),
                     on_trash: Rc::new(move |path| match vfs::move_to_trash(&path) {
                         Ok(tp) => {
@@ -521,21 +561,21 @@ pub fn build_main_window(app: &Application) {
                             rb_tr();
                             status_tr("Moved to Trash".into());
                         }
-                        Err(e) => status_tr(e.to_string()),
+                        Err(e) => err_tr("Move to Trash Failed".into(), e.to_string()),
                     }),
                     on_restore: Rc::new(move |path| match vfs::restore_from_trash(&path) {
                         Ok(_) => {
                             rb_rs();
                             status_rs("Restored from Trash".into());
                         }
-                        Err(e) => status_rs(e.to_string()),
+                        Err(e) => err_rs("Restore Failed".into(), e.to_string()),
                     }),
                     on_delete_perm: Rc::new(move |path| match vfs::remove_permanent(&path) {
                         Ok(()) => {
                             rb_dp();
                             status_dp("Deleted permanently".into());
                         }
-                        Err(e) => status_dp(e.to_string()),
+                        Err(e) => err_dp("Delete Failed".into(), e.to_string()),
                     }),
                     on_rename: Rc::new(move |path| {
                         let current = path
@@ -546,6 +586,7 @@ pub fn build_main_window(app: &Application) {
                         let h = hist_ren.clone();
                         let r = rb_ren.clone();
                         let s = status_ren.clone();
+                        let er = err_ren.clone();
                         dialogs::show_prompt_dialog(
                             &win_ren,
                             "Rename",
@@ -560,7 +601,7 @@ pub fn build_main_window(app: &Application) {
                                     r();
                                     s(format!("Renamed to {}", new_name));
                                 }
-                                Err(e) => s(e.to_string()),
+                                Err(e) => er("Rename Failed".into(), e.to_string()),
                             }),
                         );
                     }),
@@ -591,7 +632,7 @@ pub fn build_main_window(app: &Application) {
                                 rb_pa();
                                 status_pa(if is_cut { "Moved item" } else { "Copied item" }.into());
                             }
-                            Err(e) => status_pa(e.to_string()),
+                            Err(e) => err_pa("Paste Failed".into(), e.to_string()),
                         }
                     }),
                     on_properties: Rc::new(move |path| {
@@ -604,6 +645,7 @@ pub fn build_main_window(app: &Application) {
                         let h = hist_nf.clone();
                         let r = rb_nf.clone();
                         let s = status_nf.clone();
+                        let er = err_nf.clone();
                         dialogs::show_prompt_dialog(
                             &win_nf,
                             "New Folder",
@@ -615,11 +657,12 @@ pub fn build_main_window(app: &Application) {
                                     r();
                                     s(format!("Created {}", name));
                                 }
-                                Err(e) => s(e.to_string()),
+                                Err(e) => er("Create Folder Failed".into(), e.to_string()),
                             }),
                         );
                     }),
                     on_status: status_ref.clone(),
+                    on_error: err_ref.clone(),
                     get_devices: Rc::new(kdeconnect::list_devices),
                 }
             };
@@ -779,6 +822,7 @@ pub fn build_main_window(app: &Application) {
             })
         },
         on_status: set_status.clone(),
+        on_error: show_error.clone(),
     };
     let sidebar = Sidebar::new(app_cfg.borrow().side_pane_mode, sidebar_callbacks.clone());
     sidebar.root.set_width_request(150);
@@ -894,11 +938,13 @@ pub fn build_main_window(app: &Application) {
         let hist = history.clone();
         let rb = refresh_active.clone();
         let st = set_status.clone();
+        let er = show_error.clone();
         Rc::new(move || {
             let dir = ap().state.borrow().path.clone();
             let h = hist.clone();
             let r = rb.clone();
             let s = st.clone();
+            let e_cb = er.clone();
             dialogs::show_prompt_dialog(
                 &win,
                 "New Folder",
@@ -910,7 +956,7 @@ pub fn build_main_window(app: &Application) {
                         r();
                         s(format!("Created {}", name));
                     }
-                    Err(e) => s(e.to_string()),
+                    Err(e) => e_cb("Create Folder Failed".into(), e.to_string()),
                 }),
             );
         })
@@ -922,11 +968,13 @@ pub fn build_main_window(app: &Application) {
         let hist = history.clone();
         let rb = refresh_active.clone();
         let st = set_status.clone();
+        let er = show_error.clone();
         Rc::new(move || {
             let dir = ap().state.borrow().path.clone();
             let h = hist.clone();
             let r = rb.clone();
             let s = st.clone();
+            let e_cb = er.clone();
             dialogs::show_prompt_dialog(
                 &win,
                 "Create Empty File",
@@ -940,7 +988,7 @@ pub fn build_main_window(app: &Application) {
                             r();
                             s(format!("Created {}", name));
                         }
-                        Err(e) => s(e.to_string()),
+                        Err(e) => e_cb("Create File Failed".into(), e.to_string()),
                     }
                 }),
             );
@@ -1049,14 +1097,19 @@ pub fn build_main_window(app: &Application) {
     let do_connect_server: Rc<dyn Fn()> = {
         let win = window.clone();
         let st = set_status.clone();
+        let er = show_error.clone();
         Rc::new(move || {
             let st_cb = st.clone();
+            let er_cb = er.clone();
             connect_server::open_connect_dialog(
                 &win,
                 Rc::new(move |uri| {
                     match std::process::Command::new("xdg-open").arg(&uri).spawn() {
                         Ok(_) => st_cb(format!("Connecting to {}", uri)),
-                        Err(e) => st_cb(format!("Connect failed ({}): {}", uri, e)),
+                        Err(e) => er_cb(
+                            "Connect to Server Failed".into(),
+                            format!("{}: {}", uri, e),
+                        ),
                     }
                 }),
             );
@@ -1115,7 +1168,7 @@ pub fn build_main_window(app: &Application) {
                     let is_dark = g_ref
                         .borrow()
                         .resolve_is_dark(theme_mode, *sd.borrow());
-                    theme::apply_theme(&pv, &g_ref.borrow(), is_dark, alpha);
+                    theme::apply_theme(&pv, &g_ref.borrow(), theme_mode, is_dark, alpha);
 
                     for (_, tab) in tabs2.borrow().iter() {
                         tab.left.state.borrow_mut().dirs_first = dirs_first;
@@ -1149,6 +1202,7 @@ pub fn build_main_window(app: &Application) {
         let h = history.clone();
         let rb = refresh_active.clone();
         let st = set_status.clone();
+        let er = show_error.clone();
         register_action(
             "undo",
             Rc::new(move || match h.borrow_mut().undo() {
@@ -1157,7 +1211,7 @@ pub fn build_main_window(app: &Application) {
                     st(msg);
                 }
                 Ok(None) => st("Nothing to undo".into()),
-                Err(e) => st(e.to_string()),
+                Err(e) => er("Undo Failed".into(), e.to_string()),
             }),
         );
     }
@@ -1165,6 +1219,7 @@ pub fn build_main_window(app: &Application) {
         let h = history.clone();
         let rb = refresh_active.clone();
         let st = set_status.clone();
+        let er = show_error.clone();
         register_action(
             "redo",
             Rc::new(move || match h.borrow_mut().redo() {
@@ -1173,7 +1228,7 @@ pub fn build_main_window(app: &Application) {
                     st(msg);
                 }
                 Ok(None) => st("Nothing to redo".into()),
-                Err(e) => st(e.to_string()),
+                Err(e) => er("Redo Failed".into(), e.to_string()),
             }),
         );
     }
@@ -1265,10 +1320,15 @@ pub fn build_main_window(app: &Application) {
         register_action(
             "refresh-devices",
             Rc::new(move || {
-                let devs = kdeconnect::list_devices();
-                let n = devs.len();
-                sb.populate_kde_devices(devs, &cbs);
-                st(format!("Found {} paired device(s)", n));
+                let sb2 = sb.clone();
+                let cbs2 = cbs.clone();
+                let st2 = st.clone();
+                st("Refreshing devices…".into());
+                kdeconnect::list_devices_async(move |devs| {
+                    let n = devs.len();
+                    sb2.populate_kde_devices(devs, &cbs2);
+                    st2(format!("Found {} paired device(s)", n));
+                });
             }),
         );
     }
@@ -1286,10 +1346,6 @@ pub fn build_main_window(app: &Application) {
     {
         let f = do_new_tab.clone();
         new_tab_btn.connect_clicked(move |_| f());
-    }
-    {
-        let f = do_toggle_sidebar.clone();
-        sidebar_btn.connect_clicked(move |_| f());
     }
     {
         let ap = active_pane_fn.clone();
@@ -1345,14 +1401,6 @@ pub fn build_main_window(app: &Application) {
     {
         let f = do_toggle_terminal.clone();
         term_btn.connect_clicked(move |_| f());
-    }
-    {
-        let f = do_toggle_info.clone();
-        info_btn.connect_clicked(move |_| f());
-    }
-    {
-        let f = do_connect_server.clone();
-        connect_btn.connect_clicked(move |_| f());
     }
     {
         let f = do_preferences.clone();

@@ -33,6 +33,7 @@ pub struct PaneCallbacks {
     pub on_properties: Rc<dyn Fn(PathBuf)>,
     pub on_new_folder: Rc<dyn Fn(PathBuf)>,
     pub on_status: Rc<dyn Fn(String)>,
+    pub on_error: Rc<dyn Fn(String, String)>,
     pub get_devices: Rc<dyn Fn() -> Vec<KdeDevice>>,
 }
 
@@ -432,8 +433,16 @@ impl FilePane {
         let base_entries = if is_trash {
             vfs::list_trash_entries().unwrap_or_default()
         } else {
-            vfs::list_dir(&path, show_hidden, &filter_text, sort_field, sort_dir, dirs_first)
-                .unwrap_or_default()
+            match vfs::list_dir(&path, show_hidden, &filter_text, sort_field, sort_dir, dirs_first) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    (self.callbacks.on_error)(
+                        "Cannot Open Folder".into(),
+                        format!("{}: {}", path.display(), e),
+                    );
+                    Vec::new()
+                }
+            }
         };
 
         let mut rows: Vec<FlatRow> = Vec::new();
@@ -645,12 +654,20 @@ impl FilePane {
             let entry = &row_data.entry;
             let cell = if is_icons {
                 let b = GtkBox::new(Orientation::Vertical, 4);
-                b.set_width_request(96);
+                b.set_width_request(104);
+                b.set_halign(Align::Center);
                 let img = Image::from_icon_name(icon_name_for(entry));
                 img.set_pixel_size(48);
+                img.set_halign(Align::Center);
                 let lbl = Label::new(Some(&entry.name));
-                lbl.set_max_width_chars(13);
+                lbl.set_max_width_chars(14);
+                lbl.set_width_chars(12);
+                lbl.set_wrap(true);
+                lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+                lbl.set_lines(2);
                 lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                lbl.set_justify(gtk4::Justification::Center);
+                lbl.set_halign(Align::Center);
                 b.append(&img);
                 b.append(&lbl);
                 b
@@ -834,11 +851,25 @@ fn show_context_popover(
                     let dev_clone = dev.clone();
                     let fpath = entry.path.clone();
                     let status = cb.on_status.clone();
+                    let err_cb = cb.on_error.clone();
                     add_action(
                         &dev.name,
-                        Box::new(move || match kdeconnect::share_file(&dev_clone, &fpath) {
-                            Ok(()) => status(format!("Sent to {}", dev_clone.name)),
-                            Err(e) => status(format!("Send failed: {}", e)),
+                        Box::new(move || {
+                            let dname = dev_clone.name.clone();
+                            let st = status.clone();
+                            let er = err_cb.clone();
+                            st(format!("Sending to {}…", dname));
+                            kdeconnect::share_file_async(
+                                dev_clone.clone(),
+                                fpath.clone(),
+                                move |res| match res {
+                                    Ok(()) => st(format!("Sent to {}", dname)),
+                                    Err(e) => {
+                                        st("Ready".into());
+                                        er("Send Failed".into(), format!("{}: {}", dname, e));
+                                    }
+                                },
+                            );
                         }),
                     );
                 }

@@ -1,11 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gdk4::Display;
 use gtk4::CssProvider;
 
-use crate::app_config::{self, GtkConfig};
+use crate::app_config::{self, GtkConfig, ThemeMode};
 
 fn strip_css_comments(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -27,10 +27,51 @@ fn strip_css_comments(raw: &str) -> String {
     out
 }
 
-fn parse_gtk_css_colors(raw: &str, into: &mut HashMap<String, String>) {
-    let cleaned = strip_css_comments(raw);
-    for line in cleaned.split(';') {
-        let trimmed = line.trim();
+fn extract_import_target(stmt: &str) -> Option<String> {
+    let rest = stmt.strip_prefix("@import")?.trim();
+    let inner = if let Some(u) = rest.strip_prefix("url(") {
+        u.trim_end_matches(')').trim()
+    } else {
+        rest
+    };
+    let unquoted = inner.trim_matches(|c| c == '"' || c == '\'' || c == ' ');
+    if unquoted.is_empty() || unquoted.starts_with("http://") || unquoted.starts_with("https://") {
+        None
+    } else {
+        Some(unquoted.to_string())
+    }
+}
+
+fn load_css_file_recursive(
+    path: &Path,
+    depth: usize,
+    visited: &mut HashSet<PathBuf>,
+    into: &mut HashMap<String, String>,
+) {
+    if depth > 8 {
+        return;
+    }
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !visited.insert(canonical) {
+        return;
+    }
+    let Ok(raw) = fs::read_to_string(path) else {
+        return;
+    };
+    let cleaned = strip_css_comments(&raw);
+    let parent = path.parent().unwrap_or_else(|| Path::new("/"));
+
+    for stmt in cleaned.split(';') {
+        let trimmed = stmt.trim();
+        if let Some(target) = extract_import_target(trimmed) {
+            let import_path = if Path::new(&target).is_absolute() {
+                PathBuf::from(&target)
+            } else {
+                parent.join(&target)
+            };
+            load_css_file_recursive(&import_path, depth + 1, visited, into);
+            continue;
+        }
         let Some(rest) = trimmed.strip_prefix("@define-color") else {
             continue;
         };
@@ -47,7 +88,7 @@ fn resolve_color_refs(map: &mut HashMap<String, String>) {
     let snapshot = map.clone();
     for val in map.values_mut() {
         let mut cur = val.clone();
-        for _ in 0..5 {
+        for _ in 0..8 {
             if let Some(ref_name) = cur.strip_prefix('@') {
                 if let Some(next) = snapshot.get(&ref_name.trim().to_lowercase()) {
                     cur = next.clone();
@@ -75,19 +116,20 @@ fn theme_search_dirs(theme_name: &str) -> Vec<PathBuf> {
 
 fn load_system_gtk_colors(theme_name: &str, is_dark: bool) -> HashMap<String, String> {
     let mut defs = HashMap::new();
+    let mut visited = HashSet::new();
 
-    // 1. Installed system theme CSS (GTK4 then GTK3, dark variant preferred when dark)
+    // 1. Installed system theme CSS (GTK3 then GTK4, dark variant preferred when dark)
     if !theme_name.is_empty() {
         for base in theme_search_dirs(theme_name) {
-            for ver in ["gtk-4.0", "gtk-3.0"] {
+            for ver in ["gtk-3.0", "gtk-4.0"] {
                 let candidates = if is_dark {
                     vec![base.join(ver).join("gtk-dark.css"), base.join(ver).join("gtk.css")]
                 } else {
                     vec![base.join(ver).join("gtk.css")]
                 };
                 for p in candidates {
-                    if let Ok(raw) = fs::read_to_string(&p) {
-                        parse_gtk_css_colors(&raw, &mut defs);
+                    if p.exists() {
+                        load_css_file_recursive(&p, 0, &mut visited, &mut defs);
                         break;
                     }
                 }
@@ -95,14 +137,16 @@ fn load_system_gtk_colors(theme_name: &str, is_dark: bool) -> HashMap<String, St
         }
     }
 
-    // 2. User overrides in ~/.config/gtk-3.0/gtk.css and ~/.config/gtk-4.0/gtk.css
+    // 2. User theme/colors in ~/.config/gtk-3.0 and ~/.config/gtk-4.0 (following @import)
     if let Some(cfg_dir) = dirs::config_dir() {
         for p in [
+            cfg_dir.join("gtk-3.0").join("colors.css"),
             cfg_dir.join("gtk-3.0").join("gtk.css"),
+            cfg_dir.join("gtk-4.0").join("colors.css"),
             cfg_dir.join("gtk-4.0").join("gtk.css"),
         ] {
-            if let Ok(raw) = fs::read_to_string(p) {
-                parse_gtk_css_colors(&raw, &mut defs);
+            if p.exists() {
+                load_css_file_recursive(&p, 0, &mut visited, &mut defs);
             }
         }
     }
@@ -160,9 +204,9 @@ fn pick_hex(defs: &HashMap<String, String>, names: &[&str]) -> Option<String> {
     None
 }
 
-/// Generates GTK4 CSS driven by the active system GTK theme (`@theme_bg_color`,
-/// `@theme_base_color`, `@theme_selected_bg_color`, user/theme `gtk.css` `@define-color`,
-/// and XDG Desktop Portal accent-color) while only lowering background alpha.
+/// Generates GTK4 CSS driven by the active system GTK theme (`@define-color` from
+/// system theme + `~/.config/gtk-{3,4}.0/{colors,gtk}.css` + XDG Portal accent),
+/// keeping icons and text 100% opaque while applying configurable background alpha.
 pub fn build_css(gtk_cfg: &GtkConfig, is_dark: bool, bg_alpha: f64, live_theme_name: &str) -> String {
     let alpha = bg_alpha.clamp(0.25, 1.0);
     let chrome_alpha = (alpha + 0.04).min(1.0);
@@ -183,6 +227,7 @@ pub fn build_css(gtk_cfg: &GtkConfig, is_dark: bool, bg_alpha: f64, live_theme_n
         &defs,
         &["sidebar_bg_color", "secondary_sidebar_bg_color", "view_bg_color", "theme_base_color"],
     );
+    let fg_hex = pick_hex(&defs, &["window_fg_color", "theme_fg_color", "view_fg_color", "theme_text_color"]);
 
     let accent = pick_hex(
         &defs,
@@ -197,6 +242,9 @@ pub fn build_css(gtk_cfg: &GtkConfig, is_dark: bool, bg_alpha: f64, live_theme_n
     })
     .or_else(app_config::query_system_accent_hex)
     .unwrap_or_else(|| "@theme_selected_bg_color".to_string());
+
+    let accent_fg = pick_hex(&defs, &["accent_fg_color", "theme_selected_fg_color"])
+        .unwrap_or_else(|| "#111111".to_string());
 
     let win_bg = base_rgb
         .as_ref()
@@ -227,19 +275,32 @@ pub fn build_css(gtk_cfg: &GtkConfig, is_dark: bool, bg_alpha: f64, live_theme_n
 
     let font_rule = if !gtk_cfg.font_name.is_empty() && gtk_cfg.font_size_px > 0 {
         let fam = gtk_cfg.font_name.replace('"', "");
-        format!("    font-family: \"{}\", sans-serif;\n    font-size: {}px;\n", fam, gtk_cfg.font_size_px)
+        format!(
+            "    font-family: \"{}\", sans-serif;\n    font-size: {}px;\n",
+            fam, gtk_cfg.font_size_px
+        )
     } else {
         String::new()
     };
 
-    let bg_rules = if alpha < 0.995 {
+    let fg_rule = fg_hex
+        .as_ref()
+        .map(|c| format!("    color: {};\n", c))
+        .unwrap_or_default();
+
+    let bg_rules = if alpha < 0.995 || base_rgb.is_some() {
         format!(
             r#"
 window.typer-window {{
     background-color: {win_bg};
-{font_rule}}}
+{fg_rule}{font_rule}}}
 
 .typer-chrome {{
+    background-color: {chrome_bg};
+    border-bottom: 1px solid @borders;
+}}
+
+.typer-menubar {{
     background-color: {chrome_bg};
     border-bottom: 1px solid @borders;
 }}
@@ -268,15 +329,20 @@ window.typer-window {{
             chrome_bg = chrome_bg,
             side_bg = side_bg,
             view_bg = view_bg,
+            fg_rule = fg_rule,
             font_rule = font_rule,
         )
     } else {
         format!(
             r#"
 window.typer-window {{
-{font_rule}}}
+{fg_rule}{font_rule}}}
 
 .typer-chrome {{
+    border-bottom: 1px solid @borders;
+}}
+
+.typer-menubar {{
     border-bottom: 1px solid @borders;
 }}
 
@@ -299,6 +365,7 @@ window.typer-window {{
     font-size: 11px;
 }}
 "#,
+            fg_rule = fg_rule,
             font_rule = font_rule,
         )
     };
@@ -307,17 +374,20 @@ window.typer-window {{
         r#"
 {bg_rules}
 
-.typer-menubar {{
-    border-bottom: 1px solid @borders;
-}}
-
 .typer-tabbar {{
     border-bottom: 1px solid @borders;
 }}
 
 .typer-tab-active {{
-    background-color: alpha({accent}, 0.16);
+    background-color: alpha({accent}, 0.18);
     border-bottom: 2px solid {accent};
+}}
+
+.typer-crumb-current {{
+    background-color: {accent};
+    color: {accent_fg};
+    border-radius: 4px;
+    font-weight: 600;
 }}
 
 .typer-col-header {{
@@ -334,13 +404,9 @@ window.typer-window {{
     font-size: 12px;
 }}
 
-.typer-breadcrumb-active {{
-    border-bottom: 1px solid alpha({accent}, 0.65);
-}}
-
 .typer-row {{
     padding: {row_pad}px 6px;
-    border-radius: 3px;
+    border-radius: 4px;
 }}
 
 .typer-row:hover {{
@@ -381,16 +447,27 @@ window.typer-window {{
 "#,
         bg_rules = bg_rules,
         accent = accent,
+        accent_fg = accent_fg,
         term_alpha = term_alpha,
         row_pad = row_pad,
         jump_bg = jump_bg,
     )
 }
 
-pub fn apply_theme(provider: &CssProvider, gtk_cfg: &GtkConfig, is_dark: bool, bg_alpha: f64) {
+pub fn apply_theme(
+    provider: &CssProvider,
+    gtk_cfg: &GtkConfig,
+    theme_mode: ThemeMode,
+    is_dark: bool,
+    bg_alpha: f64,
+) {
     let mut live_theme_name = String::new();
     if let Some(settings) = gtk4::Settings::default() {
-        settings.set_gtk_application_prefer_dark_theme(is_dark);
+        // Avoid triggering GTK 4.20+ deprecation warning when following system color scheme
+        if theme_mode != ThemeMode::System {
+            #[allow(deprecated)]
+            settings.set_gtk_application_prefer_dark_theme(is_dark);
+        }
         settings.set_gtk_enable_animations(gtk_cfg.enable_animations);
         if !gtk_cfg.theme_name.is_empty() {
             settings.set_gtk_theme_name(Some(&gtk_cfg.theme_name));

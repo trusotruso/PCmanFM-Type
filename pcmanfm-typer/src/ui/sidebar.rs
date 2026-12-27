@@ -5,8 +5,8 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, Image, Label, Orientation, ScrolledWindow, Separator, Stack,
-    ToggleButton,
+    Align, Box as GtkBox, Button, DropDown, Image, Label, Orientation, ScrolledWindow, Separator,
+    Stack,
 };
 
 use crate::app_config::FmSidePaneMode;
@@ -21,6 +21,7 @@ pub struct SidebarCallbacks {
     pub on_navigate: Rc<dyn Fn(PathBuf)>,
     pub on_open_trash: Rc<dyn Fn()>,
     pub on_status: Rc<dyn Fn(String)>,
+    pub on_error: Rc<dyn Fn(String, String)>,
 }
 
 pub struct Sidebar {
@@ -37,50 +38,46 @@ impl Sidebar {
         root.set_width_request(210);
         root.add_css_class("typer-sidebar");
 
-        // Classic PCManFM side-pane mode switcher: Places | Tree
-        let mode_bar = GtkBox::new(Orientation::Horizontal, 0);
-        mode_bar.add_css_class("linked");
+        // Compact PCManFM side-pane mode selector dropdown (Places / Directory Tree)
+        let mode_bar = GtkBox::new(Orientation::Horizontal, 4);
         mode_bar.set_margin_start(6);
         mode_bar.set_margin_end(6);
         mode_bar.set_margin_top(6);
         mode_bar.set_margin_bottom(4);
 
-        let places_btn = ToggleButton::with_label("Places");
-        places_btn.set_hexpand(true);
-        let tree_btn = ToggleButton::with_label("Directory Tree");
-        tree_btn.set_hexpand(true);
-        tree_btn.set_group(Some(&places_btn));
-        if initial_mode == FmSidePaneMode::DirTree {
-            tree_btn.set_active(true);
-        } else {
-            places_btn.set_active(true);
-        }
-        mode_bar.append(&places_btn);
-        mode_bar.append(&tree_btn);
+        let mode_dropdown = DropDown::from_strings(&["Places", "Directory Tree"]);
+        mode_dropdown.set_hexpand(true);
+        mode_dropdown.set_selected(if initial_mode == FmSidePaneMode::DirTree { 1 } else { 0 });
+        mode_bar.append(&mode_dropdown);
         root.append(&mode_bar);
         root.append(&Separator::new(Orientation::Horizontal));
 
         let mode_stack = Stack::new();
         mode_stack.set_vexpand(true);
 
-        // ── Places view ─────────────────────────────────────────────────────
+        // ── Places view (Places -> Devices -> Bookmarks, matching PCManFM) ────
         let places_scroller = ScrolledWindow::new();
         places_scroller.set_vexpand(true);
         places_scroller.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
 
-        let places_content = GtkBox::new(Orientation::Vertical, 6);
+        let places_content = GtkBox::new(Orientation::Vertical, 4);
         places_content.set_margin_start(6);
         places_content.set_margin_end(6);
         places_content.set_margin_top(6);
         places_content.set_margin_bottom(8);
 
+        let places_hdr = Label::new(Some("Places"));
+        places_hdr.set_halign(Align::Start);
+        places_hdr.add_css_class("typer-muted");
+        places_hdr.set_margin_start(6);
+        places_content.append(&places_hdr);
+
         let places_box = GtkBox::new(Orientation::Vertical, 1);
         places_content.append(&places_box);
 
-        places_content.append(&Separator::new(Orientation::Horizontal));
-
         let kde_header = GtkBox::new(Orientation::Horizontal, 4);
-        let kde_title = Label::new(Some("Devices (Valent / KDE)"));
+        kde_header.set_margin_top(6);
+        let kde_title = Label::new(Some("Devices"));
         kde_title.set_halign(Align::Start);
         kde_title.set_hexpand(true);
         kde_title.add_css_class("typer-muted");
@@ -132,27 +129,29 @@ impl Sidebar {
         });
 
         sidebar.populate_places(&callbacks);
-        sidebar.populate_kde_devices(kdeconnect::list_devices(), &callbacks);
         sidebar.populate_tree(&callbacks);
 
+        // Fetch Valent / KDE Connect devices asynchronously at startup
         {
-            let st = mode_stack.clone();
-            places_btn.connect_toggled(move |b| {
-                if b.is_active() {
-                    st.set_visible_child_name("places");
-                }
+            let kde_box_init = sidebar.kde_box.clone();
+            let cbs_init = callbacks.clone();
+            kdeconnect::list_devices_async(move |devs| {
+                render_kde_list(&kde_box_init, devs, cbs_init);
             });
         }
+
         {
             let st = mode_stack.clone();
             let sb_weak = Rc::downgrade(&sidebar);
             let cb_tree = callbacks.clone();
-            tree_btn.connect_toggled(move |b| {
-                if b.is_active() {
+            mode_dropdown.connect_selected_notify(move |dd| {
+                if dd.selected() == 1 {
                     st.set_visible_child_name("tree");
                     if let Some(sb) = sb_weak.upgrade() {
                         sb.populate_tree(&cb_tree);
                     }
+                } else {
+                    st.set_visible_child_name("places");
                 }
             });
         }
@@ -160,10 +159,15 @@ impl Sidebar {
         let kde_box_ref = sidebar.kde_box.clone();
         let cbs_refresh = callbacks.clone();
         refresh_btn.connect_clicked(move |_| {
-            let devs = kdeconnect::list_devices();
-            let count = devs.len();
-            render_kde_list(&kde_box_ref, devs, cbs_refresh.clone());
-            (cbs_refresh.on_status)(format!("Found {} paired device(s)", count));
+            let box_ref = kde_box_ref.clone();
+            let cbs = cbs_refresh.clone();
+            (cbs.on_status)("Refreshing devices…".into());
+            kdeconnect::list_devices_async(move |devs| {
+                let count = devs.len();
+                let st_cb = cbs.on_status.clone();
+                render_kde_list(&box_ref, devs, cbs);
+                st_cb(format!("Found {} paired device(s)", count));
+            });
         });
 
         sidebar
@@ -174,14 +178,16 @@ impl Sidebar {
             self.places_box.remove(&c);
         }
 
+        let home_dir = dirs::home_dir();
+        let home_name = home_dir
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "Home".to_string());
+
         let entries: Vec<(&str, &str, Option<PathBuf>)> = vec![
-            ("Home", "user-home-symbolic", dirs::home_dir()),
-            ("Desktop", "user-desktop-symbolic", dirs::desktop_dir()),
-            ("Documents", "folder-documents-symbolic", dirs::document_dir()),
-            ("Downloads", "folder-download-symbolic", dirs::download_dir()),
-            ("Pictures", "folder-pictures-symbolic", dirs::picture_dir()),
-            ("Music", "folder-music-symbolic", dirs::audio_dir()),
-            ("Videos", "folder-videos-symbolic", dirs::video_dir()),
+            (&home_name, "user-home", home_dir),
+            ("Desktop", "user-desktop", dirs::desktop_dir()),
         ];
 
         for (label, icon, path_opt) in entries {
@@ -192,31 +198,48 @@ impl Sidebar {
             self.places_box.append(&btn);
         }
 
-        let root_btn = place_button("Filesystem", "drive-harddisk-symbolic");
-        let nav_root = callbacks.on_navigate.clone();
-        root_btn.connect_clicked(move |_| nav_root(PathBuf::from("/")));
-        self.places_box.append(&root_btn);
-
         let trash_label = match vfs::trash_count() {
             0 => "Trash".to_string(),
             n => format!("Trash ({})", n),
         };
-        let trash_btn = place_button(&trash_label, "user-trash-symbolic");
+        let trash_btn = place_button(&trash_label, "user-trash");
         let trash_cb = callbacks.on_open_trash.clone();
         trash_btn.connect_clicked(move |_| trash_cb());
         self.places_box.append(&trash_btn);
+
+        let root_btn = place_button("Computer", "computer");
+        let nav_root = callbacks.on_navigate.clone();
+        root_btn.connect_clicked(move |_| nav_root(PathBuf::from("/")));
+        self.places_box.append(&root_btn);
+
+        let extra: Vec<(&str, &str, Option<PathBuf>)> = vec![
+            ("Documents", "folder-documents", dirs::document_dir()),
+            ("Downloads", "folder-download", dirs::download_dir()),
+            ("Pictures", "folder-pictures", dirs::picture_dir()),
+            ("Music", "folder-music", dirs::audio_dir()),
+            ("Videos", "folder-videos", dirs::video_dir()),
+        ];
+        for (label, icon, path_opt) in extra {
+            let Some(path) = path_opt else { continue };
+            let btn = place_button(label, icon);
+            let nav = callbacks.on_navigate.clone();
+            btn.connect_clicked(move |_| nav(path.clone()));
+            self.places_box.append(&btn);
+        }
 
         let volumes: Vec<_> = volume_manager::list_mounted_volumes()
             .into_iter()
             .filter(|v| v.root_path != Path::new("/"))
             .collect();
         if !volumes.is_empty() {
-            let sep = Separator::new(Orientation::Horizontal);
-            sep.set_margin_top(4);
-            sep.set_margin_bottom(2);
-            self.places_box.append(&sep);
+            let vol_hdr = Label::new(Some("Volumes"));
+            vol_hdr.set_halign(Align::Start);
+            vol_hdr.add_css_class("typer-muted");
+            vol_hdr.set_margin_start(6);
+            vol_hdr.set_margin_top(6);
+            self.places_box.append(&vol_hdr);
             for vol in volumes {
-                let btn = place_button(&vol.name, "drive-removable-media-symbolic");
+                let btn = place_button(&vol.name, "drive-removable-media");
                 let nav = callbacks.on_navigate.clone();
                 let target = vol.root_path.clone();
                 btn.connect_clicked(move |_| nav(target.clone()));
@@ -226,12 +249,14 @@ impl Sidebar {
 
         let user_bookmarks = bookmarks::load_gtk_bookmarks();
         if !user_bookmarks.is_empty() {
-            let sep = Separator::new(Orientation::Horizontal);
-            sep.set_margin_top(4);
-            sep.set_margin_bottom(2);
-            self.places_box.append(&sep);
+            let bm_hdr = Label::new(Some("Bookmarks"));
+            bm_hdr.set_halign(Align::Start);
+            bm_hdr.add_css_class("typer-muted");
+            bm_hdr.set_margin_start(6);
+            bm_hdr.set_margin_top(6);
+            self.places_box.append(&bm_hdr);
             for bm in user_bookmarks {
-                let btn = place_button(&bm.label, "folder-bookmark-symbolic");
+                let btn = place_button(&bm.label, "folder");
                 let nav = callbacks.on_navigate.clone();
                 let target = bm.path.clone();
                 btn.connect_clicked(move |_| nav(target.clone()));
@@ -295,9 +320,9 @@ impl Sidebar {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "/".to_string());
         let icon_name = if dirs::home_dir().as_deref() == Some(dir) {
-            "user-home-symbolic"
+            "user-home"
         } else {
-            "folder-symbolic"
+            "folder"
         };
         let nav_btn = place_button(&label_txt, icon_name);
         nav_btn.set_hexpand(true);
@@ -365,9 +390,7 @@ fn render_kde_list(container: &GtkBox, devices: Vec<KdeDevice>, callbacks: Sideb
     }
 
     if devices.is_empty() {
-        let empty = Label::new(Some(
-            "No paired devices detected.\nStart Valent or kdeconnectd to browse.",
-        ));
+        let empty = Label::new(Some("No Valent / KDE Connect devices"));
         empty.set_wrap(true);
         empty.set_halign(Align::Start);
         empty.set_margin_start(6);
@@ -408,18 +431,35 @@ fn render_kde_list(container: &GtkBox, devices: Vec<KdeDevice>, callbacks: Sideb
         let dev_for_browse = dev.clone();
         let nav_cb = callbacks.on_navigate.clone();
         let status_cb = callbacks.on_status.clone();
+        let err_cb = callbacks.on_error.clone();
+        let box_reload = container.clone();
+        let cbs_reload = callbacks.clone();
         browse_btn.connect_clicked(move |_| {
             if let Some(mp) = &dev_for_browse.mount_point {
                 nav_cb(mp.clone());
                 return;
             }
-            match kdeconnect::mount_sftp(&dev_for_browse) {
+            let dev_clone = dev_for_browse.clone();
+            let dname = dev_clone.name.clone();
+            let nav = nav_cb.clone();
+            let st = status_cb.clone();
+            let err = err_cb.clone();
+            let bx = box_reload.clone();
+            let cbs_r = cbs_reload.clone();
+            status_cb(format!("Mounting {}…", dname));
+            kdeconnect::mount_sftp_async(dev_clone, move |res| match res {
                 Ok(mp) => {
-                    status_cb(format!("Mounted {} over SFTP", dev_for_browse.name));
-                    nav_cb(mp);
+                    st(format!("Mounted {}", dname));
+                    nav(mp);
+                    kdeconnect::list_devices_async(move |devs| {
+                        render_kde_list(&bx, devs, cbs_r);
+                    });
                 }
-                Err(err) => status_cb(format!("{}: {}", dev_for_browse.name, err)),
-            }
+                Err(e) => {
+                    st("Ready".into());
+                    err(format!("Cannot Mount {}", dname), e.to_string());
+                }
+            });
         });
 
         let sub = GtkBox::new(Orientation::Horizontal, 4);
@@ -442,9 +482,15 @@ fn render_kde_list(container: &GtkBox, devices: Vec<KdeDevice>, callbacks: Sideb
         ping_btn.set_tooltip_text(Some("Ping device"));
         let dev_ping = dev.clone();
         let pstatus = callbacks.on_status.clone();
-        ping_btn.connect_clicked(move |_| match kdeconnect::ping_device(&dev_ping) {
-            Ok(()) => pstatus(format!("Ping sent to {}", dev_ping.name)),
-            Err(e) => pstatus(format!("Ping failed: {}", e)),
+        let perr = callbacks.on_error.clone();
+        ping_btn.connect_clicked(move |_| {
+            let dname = dev_ping.name.clone();
+            let st = pstatus.clone();
+            let er = perr.clone();
+            kdeconnect::ping_device_async(dev_ping.clone(), move |res| match res {
+                Ok(()) => st(format!("Ping sent to {}", dname)),
+                Err(e) => er("Ping Failed".into(), format!("{}: {}", dname, e)),
+            });
         });
 
         sub.append(&state_lbl);
@@ -456,9 +502,24 @@ fn render_kde_list(container: &GtkBox, devices: Vec<KdeDevice>, callbacks: Sideb
             unmount_btn.set_tooltip_text(Some("Unmount SFTP"));
             let dev_unmount = dev.clone();
             let ustatus = callbacks.on_status.clone();
-            unmount_btn.connect_clicked(move |_| match kdeconnect::unmount_sftp(&dev_unmount) {
-                Ok(()) => ustatus(format!("Unmounted {}", dev_unmount.name)),
-                Err(e) => ustatus(format!("Unmount failed: {}", e)),
+            let uerr = callbacks.on_error.clone();
+            let bx = container.clone();
+            let cbs_r = callbacks.clone();
+            unmount_btn.connect_clicked(move |_| {
+                let dname = dev_unmount.name.clone();
+                let st = ustatus.clone();
+                let er = uerr.clone();
+                let bx2 = bx.clone();
+                let cbs2 = cbs_r.clone();
+                kdeconnect::unmount_sftp_async(dev_unmount.clone(), move |res| match res {
+                    Ok(()) => {
+                        st(format!("Unmounted {}", dname));
+                        kdeconnect::list_devices_async(move |devs| {
+                            render_kde_list(&bx2, devs, cbs2);
+                        });
+                    }
+                    Err(e) => er("Unmount Failed".into(), format!("{}: {}", dname, e)),
+                });
             });
             sub.append(&unmount_btn);
         }

@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
 use gio::prelude::*;
 use zbus::blocking::Connection;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use zbus::zvariant::{OwnedObjectPath, OwnedValue, Signature, Value};
 
 use crate::error::{Result, TypeRError};
 
@@ -35,6 +36,57 @@ const KDE_ROOT_PATH: &str = "/modules/kdeconnect";
 
 const VALENT_SERVICE: &str = "ca.andyholmes.Valent";
 const VALENT_ROOT_PATH: &str = "/ca/andyholmes/Valent";
+
+/// Runs blocking D-Bus/GVfs work on a background thread and invokes `on_done` on
+/// the GTK main loop so the UI never freezes.
+pub fn run_async<T, F, C>(work: F, on_done: C)
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+    C: FnOnce(T) + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(work());
+    });
+    let mut cb_slot = Some(on_done);
+    glib::timeout_add_local(Duration::from_millis(45), move || {
+        match rx.try_recv() {
+            Ok(val) => {
+                if let Some(cb) = cb_slot.take() {
+                    cb(val);
+                }
+                glib::ControlFlow::Break
+            }
+            Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+            Err(mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+        }
+    });
+}
+
+pub fn list_devices_async<C: FnOnce(Vec<KdeDevice>) + 'static>(on_done: C) {
+    run_async(list_devices, on_done);
+}
+
+pub fn mount_sftp_async<C: FnOnce(Result<PathBuf>) + 'static>(dev: KdeDevice, on_done: C) {
+    run_async(move || mount_sftp(&dev), on_done);
+}
+
+pub fn unmount_sftp_async<C: FnOnce(Result<()>) + 'static>(dev: KdeDevice, on_done: C) {
+    run_async(move || unmount_sftp(&dev), on_done);
+}
+
+pub fn ping_device_async<C: FnOnce(Result<()>) + 'static>(dev: KdeDevice, on_done: C) {
+    run_async(move || ping_device(&dev), on_done);
+}
+
+pub fn share_file_async<C: FnOnce(Result<()>) + 'static>(
+    dev: KdeDevice,
+    path: PathBuf,
+    on_done: C,
+) {
+    run_async(move || share_file(&dev, &path), on_done);
+}
 
 /// Queries paired/connected devices from Valent (`ca.andyholmes.Valent`) and
 /// KDE Connect (`org.kde.kdeconnect`), falling back to `kdeconnect-cli`.
@@ -159,7 +211,7 @@ fn read_valent_battery(conn: &Connection, obj_path: &str) -> (Option<i32>, bool)
 
     let Ok((_, _, states)) = reply
         .body()
-        .deserialize::<(bool, zbus::zvariant::Signature, Vec<OwnedValue>)>()
+        .deserialize::<(bool, Signature, Vec<OwnedValue>)>()
     else {
         return (None, false);
     };
@@ -198,6 +250,36 @@ fn read_valent_battery(conn: &Connection, obj_path: &str) -> (Option<i32>, bool)
     (None, false)
 }
 
+fn list_valent_actions(conn: &Connection, obj_path: &str) -> Vec<String> {
+    conn.call_method(
+        Some(VALENT_SERVICE),
+        obj_path,
+        Some("org.gtk.Actions"),
+        "List",
+        &(),
+    )
+    .ok()
+    .and_then(|msg| msg.body().deserialize::<Vec<String>>().ok())
+    .unwrap_or_default()
+}
+
+fn is_valent_action_enabled(conn: &Connection, obj_path: &str, action: &str) -> Option<bool> {
+    let msg = conn
+        .call_method(
+            Some(VALENT_SERVICE),
+            obj_path,
+            Some("org.gtk.Actions"),
+            "Describe",
+            &(action,),
+        )
+        .ok()?;
+    let (enabled, _, _) = msg
+        .body()
+        .deserialize::<(bool, Signature, Vec<OwnedValue>)>()
+        .ok()?;
+    Some(enabled)
+}
+
 fn list_kde_devices_dbus() -> Result<Vec<KdeDevice>> {
     let conn = Connection::session().map_err(|e| TypeRError::KdeConnect(e.to_string()))?;
     let reply = conn
@@ -206,7 +288,7 @@ fn list_kde_devices_dbus() -> Result<Vec<KdeDevice>> {
             KDE_ROOT_PATH,
             Some("org.kde.kdeconnect.daemon"),
             "devices",
-            &(false, true), // onlyReachable = false, onlyPaired = true
+            &(false, true),
         )
         .map_err(|e| TypeRError::KdeConnect(e.to_string()))?;
 
@@ -321,20 +403,51 @@ pub fn ping_device(dev: &KdeDevice) -> Result<()> {
 pub fn mount_sftp(dev: &KdeDevice) -> Result<PathBuf> {
     match dev.backend {
         DeviceBackend::Valent => {
+            if !dev.reachable {
+                return Err(TypeRError::KdeConnect(format!(
+                    "{} is offline / unreachable over Valent.",
+                    dev.name
+                )));
+            }
             if let Some(existing) = match_gvfs_mount(&find_valent_sftp_mounts(), &dev.name, &dev.id) {
                 return Ok(existing);
             }
-            activate_valent_action(&dev.object_path, "sftp.browse", Vec::new())?;
-            for _ in 0..10 {
-                thread::sleep(Duration::from_millis(220));
+
+            let conn =
+                Connection::session().map_err(|e| TypeRError::KdeConnect(e.to_string()))?;
+            let actions = list_valent_actions(&conn, &dev.object_path);
+
+            let action_to_run = if actions.iter().any(|a| a == "sftp.mount") {
+                "sftp.mount"
+            } else if actions.iter().any(|a| a == "sftp.browse") {
+                "sftp.browse"
+            } else {
+                return Err(TypeRError::KdeConnect(format!(
+                    "SFTP filesystem plugin is not active on {}. Enable Filesystem Expose in Valent settings for this device.",
+                    dev.name
+                )));
+            };
+
+            if is_valent_action_enabled(&conn, &dev.object_path, action_to_run) == Some(false) {
+                return Err(TypeRError::KdeConnect(format!(
+                    "Valent reports SFTP is disabled on {}. Unlock the phone, grant storage access in KDE Connect/Valent on Android, or expose a folder first.",
+                    dev.name
+                )));
+            }
+
+            activate_valent_action(&dev.object_path, action_to_run, Vec::new())?;
+
+            for _ in 0..20 {
+                thread::sleep(Duration::from_millis(160));
                 let mounts = find_valent_sftp_mounts();
                 if let Some(mp) = match_gvfs_mount(&mounts, &dev.name, &dev.id) {
                     return Ok(mp);
                 }
             }
-            Err(TypeRError::KdeConnect(
-                "Requested Valent SFTP mount; unlock device or check GVfs permissions".into(),
-            ))
+            Err(TypeRError::KdeConnect(format!(
+                "Valent did not expose an SFTP mount for {} (action `{}` activated, no GVfs sftp mount appeared). Verify `gvfs-sftp` / `gvfs` is installed and phone storage is shared.",
+                dev.name, action_to_run
+            )))
         }
         DeviceBackend::KdeConnect => {
             let conn =
@@ -356,7 +469,15 @@ pub fn mount_sftp(dev: &KdeDevice) -> Result<PathBuf> {
 pub fn unmount_sftp(dev: &KdeDevice) -> Result<()> {
     match dev.backend {
         DeviceBackend::Valent => {
-            activate_valent_action(&dev.object_path, "sftp.unmount", Vec::new())
+            let conn =
+                Connection::session().map_err(|e| TypeRError::KdeConnect(e.to_string()))?;
+            let actions = list_valent_actions(&conn, &dev.object_path);
+            let action = if actions.iter().any(|a| a == "sftp.unmount") {
+                "sftp.unmount"
+            } else {
+                "sftp.mount"
+            };
+            activate_valent_action(&dev.object_path, action, Vec::new())
         }
         DeviceBackend::KdeConnect => {
             let conn =

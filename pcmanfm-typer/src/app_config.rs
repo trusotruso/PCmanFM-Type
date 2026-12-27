@@ -679,18 +679,43 @@ pub fn default_gtk_ini() -> &'static str {
 
 impl GtkConfig {
     pub fn load_system() -> Self {
-        let mut candidates = Vec::new();
+        let mut merged_sections: HashMap<String, HashMap<String, String>> = HashMap::new();
+        let mut chosen_source: Option<PathBuf> = None;
+        let mut raw_ini = String::new();
+
         if let Some(cfg_dir) = dirs::config_dir() {
-            candidates.push(cfg_dir.join("gtk-4.0").join("settings.ini"));
-            candidates.push(cfg_dir.join("gtk-3.0").join("settings.ini"));
-        }
-        for path in candidates {
-            if let Ok(raw) = fs::read_to_string(&path) {
-                let mut cfg = Self::parse_ini(&raw);
-                cfg.source_path = Some(path);
-                return cfg;
+            // Read GTK3 first, then let GTK4 override per-key
+            for path in [
+                cfg_dir.join("gtk-3.0").join("settings.ini"),
+                cfg_dir.join("gtk-4.0").join("settings.ini"),
+            ] {
+                if let Ok(raw) = fs::read_to_string(&path) {
+                    let secs = parse_ini_sections(&raw);
+                    for (sec_name, kv) in secs {
+                        let dst = merged_sections.entry(sec_name).or_default();
+                        for (k, v) in kv {
+                            dst.insert(k, v);
+                        }
+                    }
+                    chosen_source = Some(path);
+                    raw_ini = raw;
+                }
             }
         }
+
+        if let Some(src) = chosen_source {
+            let mut merged_text = String::from("[Settings]\n");
+            if let Some(kv) = merged_sections.get("settings") {
+                for (k, v) in kv {
+                    merged_text.push_str(&format!("{}={}\n", k, v));
+                }
+            }
+            let mut cfg = Self::parse_ini(&merged_text);
+            cfg.source_path = Some(src);
+            cfg.raw_ini = raw_ini;
+            return cfg;
+        }
+
         let mut fallback = Self::default();
         if let Ok(env_theme) = std::env::var("GTK_THEME") {
             let trimmed = env_theme.split(':').next().unwrap_or(&env_theme).trim();

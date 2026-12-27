@@ -475,3 +475,56 @@ pub fn show_prompt_dialog(
     win.present();
     entry.grab_focus();
 }
+
+pub fn show_error_dialog(parent: &ApplicationWindow, title: &str, message: &str) {
+    let win = Window::builder()
+        .transient_for(parent)
+        .modal(true)
+        .title(title)
+        .default_width(400)
+        .resizable(false)
+        .build();
+
+    let body = GtkBox::new(Orientation::Vertical, 12);
+    body.set_margin_start(16);
+    body.set_margin_end(16);
+    body.set_margin_top(16);
+    body.set_margin_bottom(14);
+
+    let row = GtkBox::new(Orientation::Horizontal, 12);
+    let icon = gtk4::Image::from_icon_name("dialog-error");
+    icon.set_pixel_size(32);
+    icon.set_valign(Align::Start);
+
+    let msg = Label::new(Some(message));
+    msg.set_wrap(true);
+    msg.set_selectable(true);
+    msg.set_halign(Align::Start);
+    msg.set_hexpand(true);
+
+    row.append(&icon);
+    row.append(&msg);
+    body.append(&row);
+
+    let ok_btn = Button::with_label("OK");
+    ok_btn.set_halign(Align::End);
+    ok_btn.add_css_class("suggested-action");
+    let w_close = win.clone();
+    ok_btn.connect_clicked(move |_| w_close.close());
+    body.append(&ok_btn);
+
+    let keys = gtk4::EventControllerKey::new();
+    let w_esc = win.clone();
+    keys.connect_key_pressed(move |_, key, _, _| {
+        if key == gdk4::Key::Escape || key == gdk4::Key::Return || key == gdk4::Key::KP_Enter {
+            w_esc.close();
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+    win.add_controller(keys);
+
+    win.set_child(Some(&body));
+    win.present();
+    ok_btn.grab_focus();
+}
