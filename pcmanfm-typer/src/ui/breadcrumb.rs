@@ -13,11 +13,13 @@ pub struct BreadcrumbBar {
 
 impl BreadcrumbBar {
     pub fn new(on_navigate: Rc<dyn Fn(PathBuf)>) -> Self {
-        let root = GtkBox::new(Orientation::Horizontal, 4);
-        root.set_margin_start(6);
-        root.set_margin_end(6);
-        root.set_margin_top(4);
-        root.set_margin_bottom(4);
+        let root = GtkBox::new(Orientation::Horizontal, 2);
+        root.set_hexpand(true);
+        root.add_css_class("typer-breadcrumb");
+        root.set_margin_start(2);
+        root.set_margin_end(2);
+        root.set_margin_top(0);
+        root.set_margin_bottom(0);
 
         let stack = Stack::new();
         stack.set_hexpand(true);

@@ -288,6 +288,12 @@ pub fn build_css(gtk_cfg: &GtkConfig, is_dark: bool, bg_alpha: f64, live_theme_n
         .map(|c| format!("    color: {};\n", c))
         .unwrap_or_default();
 
+    let menu_bg = surface_rgb
+        .as_ref()
+        .or(base_rgb.as_ref())
+        .map(|rgb| format!("rgba({}, {:.3})", rgb, alpha))
+        .unwrap_or_else(|| format!("alpha(@theme_base_color, {:.3})", alpha));
+
     let bg_rules = if alpha < 0.995 || base_rgb.is_some() {
         format!(
             r#"
@@ -374,8 +380,55 @@ window.typer-window {{
         r#"
 {bg_rules}
 
+/* Compact PCManFM chrome & sidebar density */
+.typer-menubar item {{
+    padding: 2px 7px;
+    min-height: 22px;
+}}
+
+.typer-chrome button,
+.typer-chrome togglebutton {{
+    min-height: 24px;
+    min-width: 24px;
+    padding: 2px 5px;
+}}
+
+.typer-sidebar dropdown > button {{
+    min-height: 24px;
+    padding: 2px 6px;
+}}
+
+.typer-sidebar button.flat {{
+    min-height: 22px;
+    padding: 2px 6px;
+}}
+
+/* Crisp rectangular right-click menu matching window opacity */
+popover.typer-context-menu > contents {{
+    background-color: {menu_bg};
+    border: 1px solid @borders;
+    border-radius: 2px;
+    padding: 3px;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.38);
+}}
+
+popover.typer-context-menu button.flat {{
+    min-height: 22px;
+    padding: 3px 10px;
+    border-radius: 2px;
+}}
+
+popover.typer-context-menu button.flat:hover {{
+    background-color: alpha({accent}, 0.22);
+}}
+
 .typer-tabbar {{
     border-bottom: 1px solid @borders;
+}}
+
+.typer-tabbar button.flat {{
+    min-height: 22px;
+    padding: 1px 6px;
 }}
 
 .typer-tab-active {{
@@ -383,10 +436,20 @@ window.typer-window {{
     border-bottom: 2px solid {accent};
 }}
 
+.typer-breadcrumb button.flat {{
+    min-height: 22px;
+    padding: 1px 6px;
+}}
+
+.typer-breadcrumb entry {{
+    min-height: 24px;
+    padding: 1px 6px;
+}}
+
 .typer-crumb-current {{
     background-color: {accent};
     color: {accent_fg};
-    border-radius: 4px;
+    border-radius: 3px;
     font-weight: 600;
 }}
 
@@ -406,10 +469,16 @@ window.typer-window {{
 
 .typer-row {{
     padding: {row_pad}px 6px;
-    border-radius: 4px;
+    border-radius: 3px;
 }}
 
-.typer-row:hover {{
+.typer-icon-cell {{
+    padding: 3px 2px;
+    border-radius: 3px;
+}}
+
+.typer-row:hover,
+.typer-icon-cell:hover {{
     background-color: alpha(@theme_fg_color, 0.06);
 }}
 
@@ -446,6 +515,7 @@ window.typer-window {{
 }}
 "#,
         bg_rules = bg_rules,
+        menu_bg = menu_bg,
         accent = accent,
         accent_fg = accent_fg,
         term_alpha = term_alpha,

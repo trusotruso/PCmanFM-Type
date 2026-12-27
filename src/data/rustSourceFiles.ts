@@ -1,7 +1,7 @@
 // Loads all PCmanFM-TypeR Rust project files directly from /pcmanfm-typer/ at build time
 // so the live file manager displays the exact source without duplication.
 const RAW_TYPER_FILES = import.meta.glob<string>(
-  '../../pcmanfm-typer/**/*.{rs,toml,md}',
+  '../../pcmanfm-typer/**/*.{rs,toml,md,sh}',
   { query: '?raw', import: 'default', eager: true }
 );
 

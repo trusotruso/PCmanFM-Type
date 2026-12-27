@@ -18,6 +18,7 @@ use crate::history::{HistoryManager, UndoAction};
 use crate::kdeconnect;
 use crate::tab_page::FmTabPage;
 use crate::theme;
+use crate::ui::breadcrumb::BreadcrumbBar;
 use crate::ui::dialogs;
 use crate::ui::file_pane::{FilePane, PaneCallbacks};
 use crate::ui::info_panel::InfoPanel;
@@ -152,13 +153,24 @@ pub fn build_main_window(app: &Application) {
         })
     };
 
-    // 2. Classic PCManFM Toolbar
+    let toolbar_nav_slot: Rc<RefCell<Option<Rc<dyn Fn(PathBuf)>>>> = Rc::new(RefCell::new(None));
+    let toolbar_nav_fn: Rc<dyn Fn(PathBuf)> = {
+        let slot = toolbar_nav_slot.clone();
+        Rc::new(move |p| {
+            if let Some(cb) = slot.borrow().as_ref() {
+                cb(p);
+            }
+        })
+    };
+    let toolbar_breadcrumb = Rc::new(BreadcrumbBar::new(toolbar_nav_fn.clone()));
+
+    // 2. Classic Compact PCManFM Toolbar with unified Path Bar
     let toolbar = GtkBox::new(Orientation::Horizontal, 3);
     toolbar.add_css_class("typer-chrome");
-    toolbar.set_margin_start(6);
-    toolbar.set_margin_end(6);
-    toolbar.set_margin_top(4);
-    toolbar.set_margin_bottom(4);
+    toolbar.set_margin_start(4);
+    toolbar.set_margin_end(4);
+    toolbar.set_margin_top(2);
+    toolbar.set_margin_bottom(2);
 
     let new_tab_btn = Button::from_icon_name("tab-new-symbolic");
     new_tab_btn.add_css_class("flat");
@@ -173,9 +185,6 @@ pub fn build_main_window(app: &Application) {
     let up_btn = Button::from_icon_name("go-up-symbolic");
     up_btn.add_css_class("flat");
     up_btn.set_tooltip_text(Some("Parent Folder (Alt+Up)"));
-    let home_btn = Button::from_icon_name("go-home-symbolic");
-    home_btn.add_css_class("flat");
-    home_btn.set_tooltip_text(Some("Home Folder (Alt+Home)"));
     let refresh_btn = Button::from_icon_name("view-refresh-symbolic");
     refresh_btn.add_css_class("flat");
     refresh_btn.set_tooltip_text(Some("Reload (F5)"));
@@ -204,18 +213,6 @@ pub fn build_main_window(app: &Application) {
     view_group.append(&compact_btn);
     view_group.append(&details_btn);
 
-    let new_folder_btn = Button::from_icon_name("folder-new-symbolic");
-    new_folder_btn.add_css_class("flat");
-    new_folder_btn.set_tooltip_text(Some("New Folder (F10)"));
-
-    let hidden_btn = Button::from_icon_name("view-reveal-symbolic");
-    hidden_btn.add_css_class("flat");
-    hidden_btn.set_tooltip_text(Some("Toggle Hidden Files (Ctrl+H)"));
-
-    let filter_btn = Button::from_icon_name("edit-find-symbolic");
-    filter_btn.add_css_class("flat");
-    filter_btn.set_tooltip_text(Some("Filter Bar (Ctrl+I or /)"));
-
     let split_btn = Button::from_icon_name("view-dual-symbolic");
     split_btn.add_css_class("flat");
     split_btn.set_tooltip_text(Some("Split View (F3)"));
@@ -223,9 +220,6 @@ pub fn build_main_window(app: &Application) {
     let term_btn = Button::from_icon_name("utilities-terminal-symbolic");
     term_btn.add_css_class("flat");
     term_btn.set_tooltip_text(Some("Terminal Drawer (F4)"));
-
-    let spacer = GtkBox::new(Orientation::Horizontal, 0);
-    spacer.set_hexpand(true);
 
     let prefs_btn = Button::from_icon_name("preferences-system-symbolic");
     prefs_btn.add_css_class("flat");
@@ -236,17 +230,14 @@ pub fn build_main_window(app: &Application) {
     toolbar.append(&back_btn);
     toolbar.append(&fwd_btn);
     toolbar.append(&up_btn);
-    toolbar.append(&home_btn);
     toolbar.append(&refresh_btn);
     toolbar.append(&Separator::new(Orientation::Vertical));
     toolbar.append(&view_group);
-    toolbar.append(&spacer);
-    toolbar.append(&new_folder_btn);
-    toolbar.append(&hidden_btn);
-    toolbar.append(&filter_btn);
+    toolbar.append(&Separator::new(Orientation::Vertical));
+    toolbar.append(&toolbar_breadcrumb.root);
+    toolbar.append(&Separator::new(Orientation::Vertical));
     toolbar.append(&split_btn);
     toolbar.append(&term_btn);
-    toolbar.append(&Separator::new(Orientation::Vertical));
     toolbar.append(&prefs_btn);
     root.append(&toolbar);
 
@@ -288,6 +279,8 @@ pub fn build_main_window(app: &Application) {
     let info_panel_slot: Rc<RefCell<Option<Rc<InfoPanel>>>> = Rc::new(RefCell::new(None));
     let term_slot: Rc<RefCell<Option<Rc<TerminalDrawer>>>> = Rc::new(RefCell::new(None));
     let rebuild_tabs_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+    let create_tab_slot: Rc<RefCell<Option<Rc<dyn Fn(PathBuf)>>>> = Rc::new(RefCell::new(None));
+    let toggle_hidden_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
 
     let active_tab_fn: Rc<dyn Fn() -> Rc<FmTabPage>> = {
         let t = tabs.clone();
@@ -314,13 +307,21 @@ pub fn build_main_window(app: &Application) {
         let ibtn = icons_btn.clone();
         let cbtn = compact_btn.clone();
         let dbtn = details_btn.clone();
+        let tb_bc = toolbar_breadcrumb.clone();
+        let tb_nav = toolbar_nav_fn.clone();
         Rc::new(move || {
             let tab = at();
+            let is_split = *tab.split_view.borrow();
+            tab.left.set_breadcrumb_visible(is_split);
+            tab.right.set_breadcrumb_visible(is_split);
+
             let pane = tab.active_pane();
             let (cur_path, show_hidden, cur_view) = {
                 let st = pane.state.borrow();
                 (st.path.clone(), st.show_hidden, st.view_mode)
             };
+            tb_bc.set_path(&cur_path, true, tb_nav.clone());
+
             let folder_name = cur_path
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
@@ -386,6 +387,15 @@ pub fn build_main_window(app: &Application) {
         })
     };
 
+    *toolbar_nav_slot.borrow_mut() = Some({
+        let ap = active_pane_fn.clone();
+        let sync = sync_window_summary.clone();
+        Rc::new(move |path| {
+            ap().navigate_to(path);
+            sync();
+        })
+    });
+
     let refresh_active: Rc<dyn Fn()> = {
         let at = active_tab_fn.clone();
         let sync = sync_window_summary.clone();
@@ -413,6 +423,9 @@ pub fn build_main_window(app: &Application) {
         let rb_ref = refresh_active.clone();
         let rb_tabs_slot = rebuild_tabs_slot.clone();
         let sync_ref = sync_window_summary.clone();
+        let ct_slot = create_tab_slot.clone();
+        let th_slot = toggle_hidden_slot.clone();
+        let tm_slot = term_slot.clone();
 
         Rc::new(move |initial_path: PathBuf| {
             let tab_num = {
@@ -421,7 +434,7 @@ pub fn build_main_window(app: &Application) {
                 *s
             };
             let tab_id = format!("tab_{}", tab_num);
-            let split_flag: Rc<RefCell<bool>> = Rc::new(RefCell::new(true));
+            let active_is_left: Rc<RefCell<bool>> = Rc::new(RefCell::new(true));
 
             let make_pane_cbs = |is_left: bool,
                                  active_left_flag: Rc<RefCell<bool>>,
@@ -439,14 +452,19 @@ pub fn build_main_window(app: &Application) {
                 };
 
                 let al_focus = active_left_flag.clone();
+                let lp_focus = left_slot.clone();
+                let rp_focus = right_slot.clone();
+                let sync_focus = sync_ref.clone();
                 let al_open = active_left_flag.clone();
                 let lp_open = left_slot.clone();
                 let rp_open = right_slot.clone();
 
-                let rb_focus = rb_ref.clone();
                 let tp_nav = target_pane.clone();
                 let rb_tabs_nav = rb_tabs_slot.clone();
                 let sync_nav = sync_ref.clone();
+                let ct_cb = ct_slot.clone();
+                let th_cb = th_slot.clone();
+                let tm_cb = tm_slot.clone();
 
                 let ip = ip_slot.clone();
                 let status_sel = status_ref.clone();
@@ -482,12 +500,25 @@ pub fn build_main_window(app: &Application) {
                 let rb_nf = rb_ref.clone();
                 let status_nf = status_ref.clone();
                 let err_nf = err_ref.clone();
+                let win_nfi = win_ref.clone();
+                let hist_nfi = hist_ref.clone();
+                let rb_nfi = rb_ref.clone();
+                let status_nfi = status_ref.clone();
+                let err_nfi = err_ref.clone();
                 let err_open = err_ref.clone();
 
                 PaneCallbacks {
                     on_focus: Rc::new(move || {
-                        *al_focus.borrow_mut() = is_left;
-                        rb_focus();
+                        if *al_focus.borrow() != is_left {
+                            *al_focus.borrow_mut() = is_left;
+                            if let Some(lp) = lp_focus.borrow().as_ref() {
+                                lp.set_active_visual(is_left);
+                            }
+                            if let Some(rp) = rp_focus.borrow().as_ref() {
+                                rp.set_active_visual(!is_left);
+                            }
+                            sync_focus();
+                        }
                     }),
                     on_navigate: Rc::new(move |path| {
                         if let Some(p) = tp_nav() {
@@ -496,6 +527,11 @@ pub fn build_main_window(app: &Application) {
                         sync_nav();
                         if let Some(cb) = rb_tabs_nav.borrow().as_ref() {
                             cb();
+                        }
+                    }),
+                    on_open_new_tab: Rc::new(move |path| {
+                        if let Some(cb) = ct_cb.borrow().as_ref() {
+                            cb(path);
                         }
                     }),
                     on_selection_changed: Rc::new(move |entry_opt| {
@@ -661,6 +697,42 @@ pub fn build_main_window(app: &Application) {
                             }),
                         );
                     }),
+                    on_new_file: Rc::new(move |dir| {
+                        let h = hist_nfi.clone();
+                        let r = rb_nfi.clone();
+                        let s = status_nfi.clone();
+                        let er = err_nfi.clone();
+                        dialogs::show_prompt_dialog(
+                            &win_nfi,
+                            "Create Empty File",
+                            "File name",
+                            "untitled.txt",
+                            Rc::new(move |name| {
+                                let target = dir.join(&name);
+                                match std::fs::write(&target, b"") {
+                                    Ok(()) => {
+                                        h.borrow_mut().push(UndoAction::Created { path: target });
+                                        r();
+                                        s(format!("Created {}", name));
+                                    }
+                                    Err(e) => er("Create File Failed".into(), e.to_string()),
+                                }
+                            }),
+                        );
+                    }),
+                    on_open_terminal: Rc::new(move |dir| {
+                        if let Some(t) = tm_cb.borrow().as_ref() {
+                            t.set_cwd(&dir);
+                            t.root.set_visible(true);
+                            #[cfg(not(feature = "vte-terminal"))]
+                            t.focus_input();
+                        }
+                    }),
+                    on_toggle_hidden: Rc::new(move || {
+                        if let Some(cb) = th_cb.borrow().as_ref() {
+                            cb();
+                        }
+                    }),
                     on_status: status_ref.clone(),
                     on_error: err_ref.clone(),
                     get_devices: Rc::new(kdeconnect::list_devices),
@@ -676,19 +748,19 @@ pub fn build_main_window(app: &Application) {
                 cfg_snap.show_hidden,
                 cfg_snap.dirs_first,
                 cfg_snap.view_mode,
-                make_pane_cbs(true, split_flag.clone(), lp_slot.clone(), rp_slot.clone()),
+                make_pane_cbs(true, active_is_left.clone(), lp_slot.clone(), rp_slot.clone()),
             );
             let right_pane = FilePane::new(
                 initial_path,
                 cfg_snap.show_hidden,
                 cfg_snap.dirs_first,
                 cfg_snap.view_mode,
-                make_pane_cbs(false, split_flag.clone(), lp_slot.clone(), rp_slot.clone()),
+                make_pane_cbs(false, active_is_left.clone(), lp_slot.clone(), rp_slot.clone()),
             );
             *lp_slot.borrow_mut() = Some(left_pane.clone());
             *rp_slot.borrow_mut() = Some(right_pane.clone());
 
-            let tab_page = FmTabPage::new(left_pane, right_pane, split_flag);
+            let tab_page = FmTabPage::new(left_pane, right_pane, active_is_left);
             let page_clone = tab_page.clone();
             stack_ref.add_named(&page_clone.paned, Some(&tab_id));
 
@@ -702,6 +774,7 @@ pub fn build_main_window(app: &Application) {
             sync_ref();
         })
     };
+    *create_tab_slot.borrow_mut() = Some(create_tab_at.clone());
 
     let rebuild_tabs_ui: Rc<dyn Fn()> = {
         let bar = tab_bar.clone();
@@ -1009,6 +1082,7 @@ pub fn build_main_window(app: &Application) {
             rb();
         })
     };
+    *toggle_hidden_slot.borrow_mut() = Some(do_toggle_hidden.clone());
 
     let do_set_view: Rc<dyn Fn(ViewMode)> = {
         let ap = active_pane_fn.clone();
@@ -1363,10 +1437,6 @@ pub fn build_main_window(app: &Application) {
         up_btn.connect_clicked(move |_| { ap().go_up(); s(); });
     }
     {
-        let f = do_go_home.clone();
-        home_btn.connect_clicked(move |_| f());
-    }
-    {
         let rb = refresh_active.clone();
         refresh_btn.connect_clicked(move |_| rb());
     }
@@ -1381,18 +1451,6 @@ pub fn build_main_window(app: &Application) {
                 sv(mode);
             }
         });
-    }
-    {
-        let f = do_new_folder.clone();
-        new_folder_btn.connect_clicked(move |_| f());
-    }
-    {
-        let f = do_toggle_hidden.clone();
-        hidden_btn.connect_clicked(move |_| f());
-    }
-    {
-        let ap = active_pane_fn.clone();
-        filter_btn.connect_clicked(move |_| ap().toggle_filter());
     }
     {
         let f = do_toggle_split.clone();
@@ -1411,6 +1469,8 @@ pub fn build_main_window(app: &Application) {
     let global_keys = EventControllerKey::new();
     {
         let ap = active_pane_fn.clone();
+        let at_loc = active_tab_fn.clone();
+        let tb_bc = toolbar_breadcrumb.clone();
         let ts = do_toggle_split.clone();
         let tt = do_toggle_terminal.clone();
         let tsb = do_toggle_sidebar.clone();
@@ -1509,11 +1569,19 @@ pub fn build_main_window(app: &Application) {
                     return glib::Propagation::Stop;
                 }
                 gdk4::Key::l | gdk4::Key::L if ctrl => {
-                    ap().edit_location();
+                    if *at_loc().split_view.borrow() {
+                        ap().edit_location();
+                    } else {
+                        tb_bc.start_edit();
+                    }
                     return glib::Propagation::Stop;
                 }
                 gdk4::Key::d | gdk4::Key::D if alt => {
-                    ap().edit_location();
+                    if *at_loc().split_view.borrow() {
+                        ap().edit_location();
+                    } else {
+                        tb_bc.start_edit();
+                    }
                     return glib::Propagation::Stop;
                 }
                 gdk4::Key::d | gdk4::Key::D if ctrl => {

@@ -21,6 +21,7 @@ use crate::vfs::{self, FileEntry, SortDir, SortField};
 pub struct PaneCallbacks {
     pub on_focus: Rc<dyn Fn()>,
     pub on_navigate: Rc<dyn Fn(PathBuf)>,
+    pub on_open_new_tab: Rc<dyn Fn(PathBuf)>,
     pub on_selection_changed: Rc<dyn Fn(Option<FileEntry>)>,
     pub on_open_file: Rc<dyn Fn(PathBuf)>,
     pub on_trash: Rc<dyn Fn(PathBuf)>,
@@ -32,6 +33,9 @@ pub struct PaneCallbacks {
     pub on_paste: Rc<dyn Fn(PathBuf)>,
     pub on_properties: Rc<dyn Fn(PathBuf)>,
     pub on_new_folder: Rc<dyn Fn(PathBuf)>,
+    pub on_new_file: Rc<dyn Fn(PathBuf)>,
+    pub on_open_terminal: Rc<dyn Fn(PathBuf)>,
+    pub on_toggle_hidden: Rc<dyn Fn()>,
     pub on_status: Rc<dyn Fn(String)>,
     pub on_error: Rc<dyn Fn(String, String)>,
     pub get_devices: Rc<dyn Fn() -> Vec<KdeDevice>>,
@@ -57,6 +61,8 @@ pub struct FilePaneState {
     pub filter_text: String,
     pub expanded: HashSet<PathBuf>,
     pub selected_path: Option<PathBuf>,
+    pub last_click: Option<(Instant, PathBuf)>,
+    pub last_item_rclick: Option<Instant>,
     pub typeahead: TypeAheadState,
     visible_rows: Vec<FlatRow>,
 }
@@ -70,11 +76,18 @@ pub struct FilePane {
     filter_bar: GtkBox,
     filter_entry: SearchEntry,
     jump_badge: Label,
+    row_widgets: Rc<RefCell<Vec<(PathBuf, GtkBox)>>>,
     callbacks: PaneCallbacks,
 }
 
 impl FilePane {
-    pub fn new(initial_path: PathBuf, show_hidden: bool, dirs_first: bool, view_mode: ViewMode, callbacks: PaneCallbacks) -> Rc<Self> {
+    pub fn new(
+        initial_path: PathBuf,
+        show_hidden: bool,
+        dirs_first: bool,
+        view_mode: ViewMode,
+        callbacks: PaneCallbacks,
+    ) -> Rc<Self> {
         let root = GtkBox::new(Orientation::Vertical, 0);
         root.set_hexpand(true);
         root.set_vexpand(true);
@@ -94,11 +107,14 @@ impl FilePane {
             filter_text: String::new(),
             expanded: HashSet::new(),
             selected_path: None,
+            last_click: None,
+            last_item_rclick: None,
             typeahead: TypeAheadState::default(),
             visible_rows: Vec::new(),
         }));
 
         let breadcrumb = BreadcrumbBar::new(callbacks.on_navigate.clone());
+        breadcrumb.root.set_visible(false);
         root.append(&breadcrumb.root);
 
         let overlay = Overlay::new();
@@ -128,8 +144,8 @@ impl FilePane {
         let filter_bar = GtkBox::new(Orientation::Horizontal, 6);
         filter_bar.set_margin_start(8);
         filter_bar.set_margin_end(8);
-        filter_bar.set_margin_top(4);
-        filter_bar.set_margin_bottom(4);
+        filter_bar.set_margin_top(3);
+        filter_bar.set_margin_bottom(3);
         filter_bar.set_visible(false);
 
         let filter_lbl = Label::new(Some("Filter:"));
@@ -152,11 +168,13 @@ impl FilePane {
             filter_bar,
             filter_entry,
             jump_badge,
+            row_widgets: Rc::new(RefCell::new(Vec::new())),
             callbacks,
         });
 
-        // Focus tracking
+        // Pane focus tracking (does NOT rebuild widgets unless split pane switched)
         let click_focus = GestureClick::new();
+        click_focus.set_button(1);
         let pane_for_focus = Rc::downgrade(&pane);
         click_focus.connect_pressed(move |_, _, _, _| {
             if let Some(p) = pane_for_focus.upgrade() {
@@ -165,6 +183,41 @@ impl FilePane {
             }
         });
         pane.root.add_controller(click_focus);
+
+        // Empty-space right-click menu on folder background
+        let bg_rclick = GestureClick::new();
+        bg_rclick.set_button(3);
+        let pane_for_bg = Rc::downgrade(&pane);
+        bg_rclick.connect_pressed(move |gesture, _, x, y| {
+            let Some(p) = pane_for_bg.upgrade() else { return };
+            if p.state
+                .borrow()
+                .last_item_rclick
+                .map(|t| t.elapsed() < Duration::from_millis(80))
+                .unwrap_or(false)
+            {
+                return;
+            }
+            (p.callbacks.on_focus)();
+            p.state.borrow_mut().selected_path = None;
+            p.update_selection_visuals(None);
+            (p.callbacks.on_selection_changed)(None);
+            let dir_path = p.state.borrow().path.clone();
+            let is_trash = p.state.borrow().is_trash;
+            let show_hidden = p.state.borrow().show_hidden;
+            gesture.set_state(gtk4::EventSequenceState::Claimed);
+            show_bg_context_popover(
+                &p.scroller,
+                x,
+                y,
+                &dir_path,
+                is_trash,
+                show_hidden,
+                &p.callbacks,
+                Rc::downgrade(&p),
+            );
+        });
+        pane.scroller.add_controller(bg_rclick);
 
         // Filter bar events
         let pane_for_filter = Rc::downgrade(&pane);
@@ -209,7 +262,7 @@ impl FilePane {
                     let sel = p.selected_entry();
                     if let Some(entry) = sel {
                         if entry.is_dir {
-                            p.navigate_to(entry.path);
+                            (p.callbacks.on_navigate)(entry.path);
                         } else {
                             (p.callbacks.on_open_file)(entry.path);
                         }
@@ -251,11 +304,12 @@ impl FilePane {
                         }
 
                         if let Some(idx) = hit {
-                            let target = p.state.borrow().visible_rows.get(idx).map(|r| r.entry.clone());
+                            let target =
+                                p.state.borrow().visible_rows.get(idx).map(|r| r.entry.clone());
                             if let Some(entry) = target {
                                 p.state.borrow_mut().selected_path = Some(entry.path.clone());
+                                p.update_selection_visuals(Some(&entry.path));
                                 (p.callbacks.on_selection_changed)(Some(entry));
-                                p.refresh(false);
                             }
                         }
                         return glib::Propagation::Stop;
@@ -268,6 +322,28 @@ impl FilePane {
 
         pane.refresh(true);
         pane
+    }
+
+    pub fn set_breadcrumb_visible(&self, vis: bool) {
+        self.breadcrumb.root.set_visible(vis);
+    }
+
+    pub fn set_active_visual(&self, active: bool) {
+        if active {
+            self.breadcrumb.root.add_css_class("typer-breadcrumb-active");
+        } else {
+            self.breadcrumb.root.remove_css_class("typer-breadcrumb-active");
+        }
+    }
+
+    pub fn update_selection_visuals(&self, selected: Option<&Path>) {
+        for (p, widget) in self.row_widgets.borrow().iter() {
+            if selected == Some(p.as_path()) {
+                widget.add_css_class("typer-row-selected");
+            } else {
+                widget.remove_css_class("typer-row-selected");
+            }
+        }
     }
 
     pub fn navigate_to(&self, path: PathBuf) {
@@ -304,6 +380,7 @@ impl FilePane {
             }
         }
         st.selected_path = None;
+        st.last_click = None;
         st.filter_text.clear();
         drop(st);
         self.filter_entry.set_text("");
@@ -316,6 +393,7 @@ impl FilePane {
             st.is_trash = true;
             st.path = dir;
             st.selected_path = None;
+            st.last_click = None;
             st.filter_text.clear();
             drop(st);
             self.refresh(true);
@@ -329,6 +407,7 @@ impl FilePane {
             st.path = st.history[st.history_idx].clone();
             st.is_trash = false;
             st.selected_path = None;
+            st.last_click = None;
             drop(st);
             self.refresh(true);
         }
@@ -341,6 +420,7 @@ impl FilePane {
             st.path = st.history[st.history_idx].clone();
             st.is_trash = false;
             st.selected_path = None;
+            st.last_click = None;
             drop(st);
             self.refresh(true);
         }
@@ -433,7 +513,8 @@ impl FilePane {
         let base_entries = if is_trash {
             vfs::list_trash_entries().unwrap_or_default()
         } else {
-            match vfs::list_dir(&path, show_hidden, &filter_text, sort_field, sort_dir, dirs_first) {
+            match vfs::list_dir(&path, show_hidden, &filter_text, sort_field, sort_dir, dirs_first)
+            {
                 Ok(entries) => entries,
                 Err(e) => {
                     (self.callbacks.on_error)(
@@ -466,6 +547,7 @@ impl FilePane {
             }
         }
 
+        self.row_widgets.borrow_mut().clear();
         while let Some(c) = self.content_box.first_child() {
             self.content_box.remove(&c);
         }
@@ -494,7 +576,6 @@ impl FilePane {
             }
         }
 
-        let _ = &self.scroller;
         self.state.borrow_mut().visible_rows = rows;
     }
 
@@ -502,42 +583,43 @@ impl FilePane {
         let cur_field = self.state.borrow().sort_field;
         let cur_dir = self.state.borrow().sort_dir;
 
-        let make_col_header = |title: &str, field: SortField, width_px: i32, hexpand: bool, right_align: bool| {
-            let arrow = if cur_field == field {
-                if cur_dir == SortDir::Asc { " ▲" } else { " ▼" }
-            } else {
-                ""
-            };
-            let btn = Button::with_label(&format!("{}{}", title, arrow));
-            btn.add_css_class("flat");
-            btn.set_hexpand(hexpand);
-            if width_px > 0 {
-                btn.set_width_request(width_px);
-            }
-            if let Some(child) = btn.child() {
-                child.set_halign(if right_align { Align::End } else { Align::Start });
-            }
-            let st_sort = self.state.clone();
-            let focus_cb = self.callbacks.on_focus.clone();
-            btn.connect_clicked(move |_| {
-                {
-                    let mut st = st_sort.borrow_mut();
-                    if st.sort_field == field {
-                        st.sort_dir = match st.sort_dir {
-                            SortDir::Asc => SortDir::Desc,
-                            SortDir::Desc => SortDir::Asc,
-                        };
-                    } else {
-                        st.sort_field = field;
-                        st.sort_dir = SortDir::Asc;
-                    }
+        let make_col_header =
+            |title: &str, field: SortField, width_px: i32, hexpand: bool, right_align: bool| {
+                let arrow = if cur_field == field {
+                    if cur_dir == SortDir::Asc { " ▲" } else { " ▼" }
+                } else {
+                    ""
+                };
+                let btn = Button::with_label(&format!("{}{}", title, arrow));
+                btn.add_css_class("flat");
+                btn.set_hexpand(hexpand);
+                if width_px > 0 {
+                    btn.set_width_request(width_px);
                 }
-                focus_cb();
-            });
-            btn
-        };
+                if let Some(child) = btn.child() {
+                    child.set_halign(if right_align { Align::End } else { Align::Start });
+                }
+                let st_sort = self.state.clone();
+                let cur_p = self.state.borrow().path.clone();
+                let nav_cb = self.callbacks.on_navigate.clone();
+                btn.connect_clicked(move |_| {
+                    {
+                        let mut st = st_sort.borrow_mut();
+                        if st.sort_field == field {
+                            st.sort_dir = match st.sort_dir {
+                                SortDir::Asc => SortDir::Desc,
+                                SortDir::Desc => SortDir::Asc,
+                            };
+                        } else {
+                            st.sort_field = field;
+                            st.sort_dir = SortDir::Asc;
+                        }
+                    }
+                    nav_cb(cur_p.clone());
+                });
+                btn
+            };
 
-        // Classic PCManFM column header strip with matched column widths
         let header_row = GtkBox::new(Orientation::Horizontal, 6);
         header_row.add_css_class("typer-col-header");
         header_row.set_margin_start(6);
@@ -554,6 +636,7 @@ impl FilePane {
         let list = ListBox::new();
         list.set_selection_mode(gtk4::SelectionMode::None);
 
+        let mut widgets_vec = self.row_widgets.borrow_mut();
         for row_data in rows {
             let entry = &row_data.entry;
             let row_box = GtkBox::new(Orientation::Horizontal, 6);
@@ -565,7 +648,6 @@ impl FilePane {
                 row_box.add_css_class("typer-row-selected");
             }
 
-            // Fixed-width expander slot so file and folder icons align cleanly
             if entry.is_dir && !is_trash {
                 let expanded = self.state.borrow().expanded.contains(&entry.path);
                 let exp_btn = Button::from_icon_name(if expanded {
@@ -577,14 +659,15 @@ impl FilePane {
                 exp_btn.set_width_request(24);
                 let st_exp = self.state.clone();
                 let exp_path = entry.path.clone();
-                let refresh_cb = self.callbacks.on_focus.clone();
+                let cur_p = self.state.borrow().path.clone();
+                let nav_cb = self.callbacks.on_navigate.clone();
                 exp_btn.connect_clicked(move |_| {
                     let mut st = st_exp.borrow_mut();
                     if !st.expanded.remove(&exp_path) {
                         st.expanded.insert(exp_path.clone());
                     }
                     drop(st);
-                    refresh_cb();
+                    nav_cb(cur_p.clone());
                 });
                 row_box.append(&exp_btn);
             } else {
@@ -629,6 +712,7 @@ impl FilePane {
             row_box.append(&date);
 
             self.attach_item_gestures(&row_box, entry, is_trash);
+            widgets_vec.push((entry.path.clone(), row_box.clone()));
 
             let lrow = ListBoxRow::new();
             lrow.set_selectable(false);
@@ -643,25 +727,32 @@ impl FilePane {
     fn render_flow(&self, rows: &[FlatRow], selected_opt: Option<PathBuf>, is_icons: bool) {
         let flow = FlowBox::new();
         flow.set_selection_mode(gtk4::SelectionMode::None);
-        flow.set_row_spacing(6);
-        flow.set_column_spacing(6);
-        flow.set_margin_start(10);
-        flow.set_margin_end(10);
-        flow.set_margin_top(10);
-        flow.set_margin_bottom(10);
+        flow.set_homogeneous(true);
+        flow.set_valign(Align::Start);
+        flow.set_max_children_per_line(14);
+        flow.set_row_spacing(2);
+        flow.set_column_spacing(2);
+        flow.set_margin_start(4);
+        flow.set_margin_end(4);
+        flow.set_margin_top(4);
+        flow.set_margin_bottom(4);
+
+        let is_trash = self.state.borrow().is_trash;
+        let mut widgets_vec = self.row_widgets.borrow_mut();
 
         for row_data in rows {
             let entry = &row_data.entry;
             let cell = if is_icons {
-                let b = GtkBox::new(Orientation::Vertical, 4);
-                b.set_width_request(104);
+                let b = GtkBox::new(Orientation::Vertical, 3);
+                b.add_css_class("typer-icon-cell");
+                b.set_width_request(82);
                 b.set_halign(Align::Center);
                 let img = Image::from_icon_name(icon_name_for(entry));
-                img.set_pixel_size(48);
+                img.set_pixel_size(44);
                 img.set_halign(Align::Center);
                 let lbl = Label::new(Some(&entry.name));
-                lbl.set_max_width_chars(14);
-                lbl.set_width_chars(12);
+                lbl.set_max_width_chars(12);
+                lbl.set_width_chars(11);
                 lbl.set_wrap(true);
                 lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
                 lbl.set_lines(2);
@@ -672,8 +763,9 @@ impl FilePane {
                 b.append(&lbl);
                 b
             } else {
-                let b = GtkBox::new(Orientation::Horizontal, 6);
-                b.set_width_request(180);
+                let b = GtkBox::new(Orientation::Horizontal, 5);
+                b.add_css_class("typer-row");
+                b.set_width_request(156);
                 let img = Image::from_icon_name(icon_name_for(entry));
                 img.set_pixel_size(16);
                 let lbl = Label::new(Some(&entry.name));
@@ -683,11 +775,12 @@ impl FilePane {
                 b.append(&lbl);
                 b
             };
-            cell.add_css_class("typer-row");
+
             if selected_opt.as_deref() == Some(entry.path.as_path()) {
                 cell.add_css_class("typer-row-selected");
             }
-            self.attach_item_gestures(&cell, entry, self.state.borrow().is_trash);
+            self.attach_item_gestures(&cell, entry, is_trash);
+            widgets_vec.push((entry.path.clone(), cell.clone()));
             flow.insert(&cell, -1);
         }
 
@@ -696,18 +789,53 @@ impl FilePane {
 
     fn attach_item_gestures(&self, widget: &GtkBox, entry: &FileEntry, is_trash: bool) {
         let click = GestureClick::new();
+        click.set_button(1);
         let entry_c = entry.clone();
         let st_c = self.state.clone();
+        let rw_c = self.row_widgets.clone();
         let sel_cb = self.callbacks.on_selection_changed.clone();
         let nav_cb = self.callbacks.on_navigate.clone();
         let open_cb = self.callbacks.on_open_file.clone();
         let focus_cb = self.callbacks.on_focus.clone();
+        let root_c = self.root.clone();
 
-        click.connect_pressed(move |_, n_press, _, _| {
+        click.connect_pressed(move |gesture, n_press, _, _| {
+            gesture.set_state(gtk4::EventSequenceState::Claimed);
             focus_cb();
-            st_c.borrow_mut().selected_path = Some(entry_c.path.clone());
+            if !root_c.is_focus() {
+                root_c.grab_focus();
+            }
+
+            let now = Instant::now();
+            let is_double = {
+                let mut st = st_c.borrow_mut();
+                let dbl = n_press >= 2
+                    || st
+                        .last_click
+                        .as_ref()
+                        .map(|(t, p)| {
+                            p == &entry_c.path && now.duration_since(*t) <= Duration::from_millis(450)
+                        })
+                        .unwrap_or(false);
+                st.selected_path = Some(entry_c.path.clone());
+                st.last_click = if dbl {
+                    None
+                } else {
+                    Some((now, entry_c.path.clone()))
+                };
+                dbl
+            };
+
+            for (p, w) in rw_c.borrow().iter() {
+                if p == &entry_c.path {
+                    w.add_css_class("typer-row-selected");
+                } else {
+                    w.remove_css_class("typer-row-selected");
+                }
+            }
+
             sel_cb(Some(entry_c.clone()));
-            if n_press == 2 {
+            if is_double {
                 if entry_c.is_dir {
                     nav_cb(entry_c.path.clone());
                 } else {
@@ -717,16 +845,33 @@ impl FilePane {
         });
         widget.add_controller(click);
 
-        // Right-click popover context menu with Send via KDE Connect
+        // Right-click rectangular opacity-respecting context menu
         let rclick = GestureClick::new();
         rclick.set_button(3);
         let entry_r = entry.clone();
+        let st_r = self.state.clone();
+        let rw_r = self.row_widgets.clone();
         let cb_r = self.callbacks.clone();
         let widget_weak = widget.downgrade();
         let dir_path = self.state.borrow().path.clone();
-        rclick.connect_pressed(move |_, _, x, y| {
+        rclick.connect_pressed(move |gesture, _, x, y| {
             let Some(w) = widget_weak.upgrade() else { return };
-            show_context_popover(&w, x, y, &entry_r, &dir_path, is_trash, &cb_r);
+            gesture.set_state(gtk4::EventSequenceState::Claimed);
+            {
+                let mut st = st_r.borrow_mut();
+                st.last_item_rclick = Some(Instant::now());
+                st.selected_path = Some(entry_r.path.clone());
+            }
+            (cb_r.on_focus)();
+            for (p, row_w) in rw_r.borrow().iter() {
+                if p == &entry_r.path {
+                    row_w.add_css_class("typer-row-selected");
+                } else {
+                    row_w.remove_css_class("typer-row-selected");
+                }
+            }
+            (cb_r.on_selection_changed)(Some(entry_r.clone()));
+            show_item_context_popover(&w, x, y, &entry_r, &dir_path, is_trash, &cb_r);
         });
         widget.add_controller(rclick);
     }
@@ -748,7 +893,9 @@ fn flatten_rows(
     let path = entry.path.clone();
     out.push(FlatRow { entry, depth });
     if should_walk {
-        if let Ok(children) = vfs::list_dir(&path, show_hidden, filter_text, sort_field, sort_dir, dirs_first) {
+        if let Ok(children) =
+            vfs::list_dir(&path, show_hidden, filter_text, sort_field, sort_dir, dirs_first)
+        {
             for child in children {
                 flatten_rows(
                     child,
@@ -766,7 +913,49 @@ fn flatten_rows(
     }
 }
 
-fn show_context_popover(
+fn new_rect_popover(parent: &impl IsA<gtk4::Widget>, x: f64, y: f64) -> (Popover, GtkBox) {
+    let pop = Popover::new();
+    pop.set_parent(parent);
+    pop.set_has_arrow(false);
+    pop.add_css_class("typer-context-menu");
+    pop.set_pointing_to(Some(&gdk4::Rectangle::new(x as i32, y as i32, 1, 1)));
+    pop.connect_closed(|p| {
+        if p.parent().is_some() {
+            p.unparent();
+        }
+    });
+
+    let menu = GtkBox::new(Orientation::Vertical, 1);
+    menu.set_width_request(210);
+    (pop, menu)
+}
+
+fn append_menu_row(pop: &Popover, menu: &GtkBox, label: &str, accel: Option<&str>, action: Box<dyn Fn()>) {
+    let row = GtkBox::new(Orientation::Horizontal, 16);
+    let lbl = Label::new(Some(label));
+    lbl.set_halign(Align::Start);
+    lbl.set_hexpand(true);
+    row.append(&lbl);
+
+    if let Some(a) = accel {
+        let acc = Label::new(Some(a));
+        acc.set_halign(Align::End);
+        acc.add_css_class("typer-muted");
+        row.append(&acc);
+    }
+
+    let btn = Button::new();
+    btn.set_child(Some(&row));
+    btn.add_css_class("flat");
+    let p = pop.clone();
+    btn.connect_clicked(move |_| {
+        p.popdown();
+        action();
+    });
+    menu.append(&btn);
+}
+
+fn show_item_context_popover(
     parent: &GtkBox,
     x: f64,
     y: f64,
@@ -775,65 +964,101 @@ fn show_context_popover(
     is_trash: bool,
     cb: &PaneCallbacks,
 ) {
-    let pop = Popover::new();
-    pop.set_parent(parent);
-    pop.set_pointing_to(Some(&gdk4::Rectangle::new(x as i32, y as i32, 1, 1)));
-
-    let menu = GtkBox::new(Orientation::Vertical, 2);
-    menu.set_margin_start(4);
-    menu.set_margin_end(4);
-    menu.set_margin_top(4);
-    menu.set_margin_bottom(4);
-
-    let add_action = |label: &str, action: Box<dyn Fn()>| {
-        let btn = Button::with_label(label);
-        btn.add_css_class("flat");
-        let p = pop.clone();
-        btn.connect_clicked(move |_| {
-            p.popdown();
-            action();
-        });
-        menu.append(&btn);
-    };
+    let (pop, menu) = new_rect_popover(parent, x, y);
 
     if is_trash {
         let rp = entry.path.clone();
         let rcb = cb.on_restore.clone();
-        add_action("Restore", Box::new(move || rcb(rp.clone())));
+        append_menu_row(&pop, &menu, "Restore", None, Box::new(move || rcb(rp.clone())));
 
         let dp = entry.path.clone();
         let dcb = cb.on_delete_perm.clone();
-        add_action("Delete Permanently", Box::new(move || dcb(dp.clone())));
+        append_menu_row(
+            &pop,
+            &menu,
+            "Delete Permanently",
+            Some("Del"),
+            Box::new(move || dcb(dp.clone())),
+        );
     } else {
         let op = entry.path.clone();
         let is_dir = entry.is_dir;
         let nav = cb.on_navigate.clone();
         let open = cb.on_open_file.clone();
-        add_action("Open", Box::new(move || {
-            if is_dir { nav(op.clone()) } else { open(op.clone()) }
-        }));
+        append_menu_row(
+            &pop,
+            &menu,
+            "Open",
+            Some("Enter"),
+            Box::new(move || if is_dir { nav(op.clone()) } else { open(op.clone()) }),
+        );
 
-        let rnp = entry.path.clone();
-        let rncb = cb.on_rename.clone();
-        add_action("Rename (F2)", Box::new(move || rncb(rnp.clone())));
+        if entry.is_dir {
+            let ntp = entry.path.clone();
+            let nt_cb = cb.on_open_new_tab.clone();
+            append_menu_row(
+                &pop,
+                &menu,
+                "Open in New Tab",
+                None,
+                Box::new(move || nt_cb(ntp.clone())),
+            );
+        }
 
-        let cp = entry.path.clone();
-        let ccb = cb.on_copy.clone();
-        add_action("Copy (Ctrl+C)", Box::new(move || ccb(cp.clone())));
+        menu.append(&Separator::new(Orientation::Horizontal));
 
         let xp = entry.path.clone();
         let xcb = cb.on_cut.clone();
-        add_action("Cut (Ctrl+X)", Box::new(move || xcb(xp.clone())));
+        append_menu_row(
+            &pop,
+            &menu,
+            "Cut",
+            Some("Ctrl+X"),
+            Box::new(move || xcb(xp.clone())),
+        );
+
+        let cp = entry.path.clone();
+        let ccb = cb.on_copy.clone();
+        append_menu_row(
+            &pop,
+            &menu,
+            "Copy",
+            Some("Ctrl+C"),
+            Box::new(move || ccb(cp.clone())),
+        );
 
         let pp = current_dir.to_path_buf();
         let pcb = cb.on_paste.clone();
-        add_action("Paste (Ctrl+V)", Box::new(move || pcb(pp.clone())));
+        append_menu_row(
+            &pop,
+            &menu,
+            "Paste",
+            Some("Ctrl+V"),
+            Box::new(move || pcb(pp.clone())),
+        );
 
-        let nf_dir = current_dir.to_path_buf();
-        let nf_cb = cb.on_new_folder.clone();
-        add_action("New Folder (F10)", Box::new(move || nf_cb(nf_dir.clone())));
+        menu.append(&Separator::new(Orientation::Horizontal));
 
-        // Valent / KDE Connect share targets
+        let rnp = entry.path.clone();
+        let rncb = cb.on_rename.clone();
+        append_menu_row(
+            &pop,
+            &menu,
+            "Rename...",
+            Some("F2"),
+            Box::new(move || rncb(rnp.clone())),
+        );
+
+        let tp = entry.path.clone();
+        let tcb = cb.on_trash.clone();
+        append_menu_row(
+            &pop,
+            &menu,
+            "Move to Trash",
+            Some("Del"),
+            Box::new(move || tcb(tp.clone())),
+        );
+
         if !entry.is_dir {
             let devices: Vec<KdeDevice> = (cb.get_devices)()
                 .into_iter()
@@ -844,7 +1069,9 @@ fn show_context_popover(
                 let lbl = Label::new(Some("Send to Device"));
                 lbl.add_css_class("typer-muted");
                 lbl.set_halign(Align::Start);
-                lbl.set_margin_start(8);
+                lbl.set_margin_start(10);
+                lbl.set_margin_top(2);
+                lbl.set_margin_bottom(2);
                 menu.append(&lbl);
 
                 for dev in devices {
@@ -852,8 +1079,11 @@ fn show_context_popover(
                     let fpath = entry.path.clone();
                     let status = cb.on_status.clone();
                     let err_cb = cb.on_error.clone();
-                    add_action(
+                    append_menu_row(
+                        &pop,
+                        &menu,
                         &dev.name,
+                        None,
                         Box::new(move || {
                             let dname = dev_clone.name.clone();
                             let st = status.clone();
@@ -875,16 +1105,120 @@ fn show_context_popover(
                 }
             }
         }
-
-        menu.append(&Separator::new(Orientation::Horizontal));
-        let tp = entry.path.clone();
-        let tcb = cb.on_trash.clone();
-        add_action("Move to Trash (Del)", Box::new(move || tcb(tp.clone())));
     }
 
+    menu.append(&Separator::new(Orientation::Horizontal));
     let prop_p = entry.path.clone();
     let prop_cb = cb.on_properties.clone();
-    add_action("Properties", Box::new(move || prop_cb(prop_p.clone())));
+    append_menu_row(
+        &pop,
+        &menu,
+        "Properties",
+        None,
+        Box::new(move || prop_cb(prop_p.clone())),
+    );
+
+    pop.set_child(Some(&menu));
+    pop.popup();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_bg_context_popover(
+    parent: &ScrolledWindow,
+    x: f64,
+    y: f64,
+    current_dir: &Path,
+    is_trash: bool,
+    show_hidden: bool,
+    cb: &PaneCallbacks,
+    pane_weak: std::rc::Weak<FilePane>,
+) {
+    let (pop, menu) = new_rect_popover(parent, x, y);
+
+    if !is_trash {
+        let nf_dir = current_dir.to_path_buf();
+        let nf_cb = cb.on_new_folder.clone();
+        append_menu_row(
+            &pop,
+            &menu,
+            "New Folder...",
+            Some("F10"),
+            Box::new(move || nf_cb(nf_dir.clone())),
+        );
+
+        let nfi_dir = current_dir.to_path_buf();
+        let nfi_cb = cb.on_new_file.clone();
+        append_menu_row(
+            &pop,
+            &menu,
+            "Create Empty File...",
+            None,
+            Box::new(move || nfi_cb(nfi_dir.clone())),
+        );
+
+        menu.append(&Separator::new(Orientation::Horizontal));
+
+        let pp = current_dir.to_path_buf();
+        let pcb = cb.on_paste.clone();
+        append_menu_row(
+            &pop,
+            &menu,
+            "Paste",
+            Some("Ctrl+V"),
+            Box::new(move || pcb(pp.clone())),
+        );
+
+        let term_dir = current_dir.to_path_buf();
+        let term_cb = cb.on_open_terminal.clone();
+        append_menu_row(
+            &pop,
+            &menu,
+            "Open Terminal Here",
+            Some("F4"),
+            Box::new(move || term_cb(term_dir.clone())),
+        );
+
+        menu.append(&Separator::new(Orientation::Horizontal));
+    }
+
+    let hidden_label = if show_hidden {
+        "Hide Hidden Files"
+    } else {
+        "Show Hidden Files"
+    };
+    let th_cb = cb.on_toggle_hidden.clone();
+    append_menu_row(
+        &pop,
+        &menu,
+        hidden_label,
+        Some("Ctrl+H"),
+        Box::new(move || th_cb()),
+    );
+
+    let pw = pane_weak;
+    append_menu_row(
+        &pop,
+        &menu,
+        "Reload",
+        Some("F5"),
+        Box::new(move || {
+            if let Some(p) = pw.upgrade() {
+                p.refresh(true);
+            }
+        }),
+    );
+
+    menu.append(&Separator::new(Orientation::Horizontal));
+
+    let prop_p = current_dir.to_path_buf();
+    let prop_cb = cb.on_properties.clone();
+    append_menu_row(
+        &pop,
+        &menu,
+        "Folder Properties",
+        None,
+        Box::new(move || prop_cb(prop_p.clone())),
+    );
 
     pop.set_child(Some(&menu));
     pop.popup();

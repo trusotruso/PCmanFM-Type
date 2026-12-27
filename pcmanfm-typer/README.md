@@ -43,3 +43,15 @@ With full VTE PTY terminal support:
 ```sh
 cargo build --release --features vte-terminal
 ```
+
+## Install Script
+
+To build in release mode, auto-enable VTE PTY support if installed, and install the binary + desktop launcher:
+
+```sh
+cd pcmanfm-typer
+./install.sh            # user install (~/.local/bin)
+./install.sh --system   # system-wide install (/usr/local/bin)
+./install.sh --uninstall
+```
+
