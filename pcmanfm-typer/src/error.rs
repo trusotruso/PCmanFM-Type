@@ -27,9 +27,6 @@ pub enum TypeRError {
 
     #[error("KDE Connect error: {0}")]
     KdeConnect(String),
-
-    #[error("Config parse error: {0}")]
-    Config(String),
 }
 
 pub type Result<T> = std::result::Result<T, TypeRError>;

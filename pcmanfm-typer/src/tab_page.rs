@@ -12,6 +12,7 @@ use crate::ui::file_pane::FilePane;
 
 /// Upstream `typedef enum FmStatusTextType` in `src/tab-page.h`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum FmStatusTextType {
     Normal = 0,
     SelectedFiles = 1,
@@ -24,7 +25,9 @@ pub struct FmTabPage {
     pub right: Rc<FilePane>,
     pub split_view: Rc<RefCell<bool>>,
     pub active_is_left: Rc<RefCell<bool>>,
+    #[allow(dead_code)]
     pub status_text: RefCell<[String; 3]>,
+    #[allow(dead_code)]
     pub own_config: RefCell<bool>,
 }
 
@@ -58,10 +61,12 @@ impl FmTabPage {
         }
     }
 
+    #[allow(dead_code)]
     pub fn set_status_text(&self, kind: FmStatusTextType, text: String) {
         self.status_text.borrow_mut()[kind as usize] = text;
     }
 
+    #[allow(dead_code)]
     pub fn get_status_text(&self, kind: FmStatusTextType) -> String {
         self.status_text.borrow()[kind as usize].clone()
     }

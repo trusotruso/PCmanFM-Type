@@ -27,6 +27,8 @@ impl BreadcrumbBar {
         let segments_box = GtkBox::new(Orientation::Horizontal, 2);
         let scroller = ScrolledWindow::new();
         scroller.set_policy(gtk4::PolicyType::Automatic, gtk4::PolicyType::Never);
+        scroller.set_propagate_natural_height(true);
+        scroller.set_min_content_height(20);
         scroller.set_child(Some(&segments_box));
         scroller.set_hexpand(true);
         stack.add_named(&scroller, Some("crumbs"));

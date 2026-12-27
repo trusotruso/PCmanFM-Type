@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, EventControllerKey, FlowBox, GestureClick, Image, Label,
-    ListBox, ListBoxRow, Orientation, Overlay, Popover, ScrolledWindow, SearchEntry, Separator,
+    Align, Box as GtkBox, Button, EventControllerKey, FlowBox, FlowBoxChild, GestureClick, Image,
+    Label, ListBox, ListBoxRow, Orientation, Overlay, Popover, ScrolledWindow, SearchEntry,
+    Separator,
 };
 
 use crate::app_config::ViewMode;
@@ -48,6 +49,13 @@ struct FlatRow {
 }
 
 #[derive(Clone)]
+enum SelectionContainer {
+    Flow(FlowBox, Vec<(PathBuf, FlowBoxChild)>),
+    List(ListBox, Vec<(PathBuf, ListBoxRow)>),
+    None,
+}
+
+#[derive(Clone)]
 pub struct FilePaneState {
     pub path: PathBuf,
     pub is_trash: bool,
@@ -61,7 +69,6 @@ pub struct FilePaneState {
     pub filter_text: String,
     pub expanded: HashSet<PathBuf>,
     pub selected_path: Option<PathBuf>,
-    pub last_click: Option<(Instant, PathBuf)>,
     pub last_item_rclick: Option<Instant>,
     pub typeahead: TypeAheadState,
     visible_rows: Vec<FlatRow>,
@@ -76,7 +83,8 @@ pub struct FilePane {
     filter_bar: GtkBox,
     filter_entry: SearchEntry,
     jump_badge: Label,
-    row_widgets: Rc<RefCell<Vec<(PathBuf, GtkBox)>>>,
+    selection_container: Rc<RefCell<SelectionContainer>>,
+    active_popover: Rc<RefCell<Option<Popover>>>,
     callbacks: PaneCallbacks,
 }
 
@@ -107,7 +115,6 @@ impl FilePane {
             filter_text: String::new(),
             expanded: HashSet::new(),
             selected_path: None,
-            last_click: None,
             last_item_rclick: None,
             typeahead: TypeAheadState::default(),
             visible_rows: Vec::new(),
@@ -168,18 +175,28 @@ impl FilePane {
             filter_bar,
             filter_entry,
             jump_badge,
-            row_widgets: Rc::new(RefCell::new(Vec::new())),
+            selection_container: Rc::new(RefCell::new(SelectionContainer::None)),
+            active_popover: Rc::new(RefCell::new(None)),
             callbacks,
         });
 
-        // Pane focus tracking (does NOT rebuild widgets unless split pane switched)
+        // Pane focus tracking (keeps FlowBox/ListBox child focus intact for native double-click)
         let click_focus = GestureClick::new();
         click_focus.set_button(1);
         let pane_for_focus = Rc::downgrade(&pane);
         click_focus.connect_pressed(move |_, _, _, _| {
             if let Some(p) = pane_for_focus.upgrade() {
                 (p.callbacks.on_focus)();
-                p.root.grab_focus();
+                let child_has_focus = p
+                    .root
+                    .root()
+                    .and_then(|r| r.downcast::<gtk4::Window>().ok())
+                    .and_then(|w| w.focus())
+                    .map(|fw| &fw == p.root.upcast_ref::<gtk4::Widget>() || fw.is_ancestor(&p.root))
+                    .unwrap_or(false);
+                if !child_has_focus {
+                    p.root.grab_focus();
+                }
             }
         });
         pane.root.add_controller(click_focus);
@@ -206,10 +223,12 @@ impl FilePane {
             let is_trash = p.state.borrow().is_trash;
             let show_hidden = p.state.borrow().show_hidden;
             gesture.set_state(gtk4::EventSequenceState::Claimed);
+            let (rx, ry) = map_point_to_root(&p.scroller, &p.root, x, y);
             show_bg_context_popover(
-                &p.scroller,
-                x,
-                y,
+                &p.root,
+                &p.active_popover,
+                rx,
+                ry,
                 &dir_path,
                 is_trash,
                 show_hidden,
@@ -337,12 +356,24 @@ impl FilePane {
     }
 
     pub fn update_selection_visuals(&self, selected: Option<&Path>) {
-        for (p, widget) in self.row_widgets.borrow().iter() {
-            if selected == Some(p.as_path()) {
-                widget.add_css_class("typer-row-selected");
-            } else {
-                widget.remove_css_class("typer-row-selected");
-            }
+        match &*self.selection_container.borrow() {
+            SelectionContainer::Flow(fb, items) => match selected {
+                Some(path) => {
+                    if let Some((_, child)) = items.iter().find(|(p, _)| p.as_path() == path) {
+                        fb.select_child(child);
+                    }
+                }
+                None => fb.unselect_all(),
+            },
+            SelectionContainer::List(lb, items) => match selected {
+                Some(path) => {
+                    if let Some((_, row)) = items.iter().find(|(p, _)| p.as_path() == path) {
+                        lb.select_row(Some(row));
+                    }
+                }
+                None => lb.unselect_all(),
+            },
+            SelectionContainer::None => {}
         }
     }
 
@@ -380,7 +411,6 @@ impl FilePane {
             }
         }
         st.selected_path = None;
-        st.last_click = None;
         st.filter_text.clear();
         drop(st);
         self.filter_entry.set_text("");
@@ -393,7 +423,6 @@ impl FilePane {
             st.is_trash = true;
             st.path = dir;
             st.selected_path = None;
-            st.last_click = None;
             st.filter_text.clear();
             drop(st);
             self.refresh(true);
@@ -407,7 +436,6 @@ impl FilePane {
             st.path = st.history[st.history_idx].clone();
             st.is_trash = false;
             st.selected_path = None;
-            st.last_click = None;
             drop(st);
             self.refresh(true);
         }
@@ -420,7 +448,6 @@ impl FilePane {
             st.path = st.history[st.history_idx].clone();
             st.is_trash = false;
             st.selected_path = None;
-            st.last_click = None;
             drop(st);
             self.refresh(true);
         }
@@ -547,7 +574,7 @@ impl FilePane {
             }
         }
 
-        self.row_widgets.borrow_mut().clear();
+        *self.selection_container.borrow_mut() = SelectionContainer::None;
         while let Some(c) = self.content_box.first_child() {
             self.content_box.remove(&c);
         }
@@ -568,6 +595,7 @@ impl FilePane {
         }
 
         let selected_opt = self.state.borrow().selected_path.clone();
+        self.state.borrow_mut().visible_rows = rows.clone();
 
         match view_mode {
             ViewMode::Details => self.render_details(&rows, selected_opt, is_trash),
@@ -575,8 +603,6 @@ impl FilePane {
                 self.render_flow(&rows, selected_opt, view_mode == ViewMode::Icons)
             }
         }
-
-        self.state.borrow_mut().visible_rows = rows;
     }
 
     fn render_details(&self, rows: &[FlatRow], selected_opt: Option<PathBuf>, is_trash: bool) {
@@ -634,19 +660,67 @@ impl FilePane {
         self.content_box.append(&header_row);
 
         let list = ListBox::new();
-        list.set_selection_mode(gtk4::SelectionMode::None);
+        list.add_css_class("typer-list");
+        list.set_selection_mode(gtk4::SelectionMode::Single);
+        list.set_activate_on_single_click(false);
 
-        let mut widgets_vec = self.row_widgets.borrow_mut();
+        {
+            let st_sel = self.state.clone();
+            let cb_sel = self.callbacks.clone();
+            list.connect_row_selected(move |_, row_opt| {
+                let entry_opt = row_opt.and_then(|r| {
+                    let idx = r.index();
+                    if idx >= 0 {
+                        st_sel
+                            .borrow()
+                            .visible_rows
+                            .get(idx as usize)
+                            .map(|row| row.entry.clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(entry) = entry_opt {
+                    st_sel.borrow_mut().selected_path = Some(entry.path.clone());
+                    (cb_sel.on_focus)();
+                    (cb_sel.on_selection_changed)(Some(entry));
+                } else {
+                    st_sel.borrow_mut().selected_path = None;
+                    (cb_sel.on_selection_changed)(None);
+                }
+            });
+        }
+
+        {
+            let st_act = self.state.clone();
+            let cb_act = self.callbacks.clone();
+            list.connect_row_activated(move |_, row| {
+                let idx = row.index();
+                if idx >= 0 {
+                    let entry_opt = st_act
+                        .borrow()
+                        .visible_rows
+                        .get(idx as usize)
+                        .map(|r| r.entry.clone());
+                    if let Some(entry) = entry_opt {
+                        if entry.is_dir {
+                            (cb_act.on_navigate)(entry.path);
+                        } else {
+                            (cb_act.on_open_file)(entry.path);
+                        }
+                    }
+                }
+            });
+        }
+
+        let mut list_rows: Vec<(PathBuf, ListBoxRow)> = Vec::with_capacity(rows.len());
+        let mut to_select: Option<ListBoxRow> = None;
+
         for row_data in rows {
             let entry = &row_data.entry;
             let row_box = GtkBox::new(Orientation::Horizontal, 6);
             row_box.add_css_class("typer-row");
             row_box.set_margin_start((row_data.depth as i32) * 16);
-
-            let is_selected = selected_opt.as_deref() == Some(entry.path.as_path());
-            if is_selected {
-                row_box.add_css_class("typer-row-selected");
-            }
 
             if entry.is_dir && !is_trash {
                 let expanded = self.state.borrow().expanded.contains(&entry.path);
@@ -711,48 +785,107 @@ impl FilePane {
             row_box.append(&kind);
             row_box.append(&date);
 
-            self.attach_item_gestures(&row_box, entry, is_trash);
-            widgets_vec.push((entry.path.clone(), row_box.clone()));
-
             let lrow = ListBoxRow::new();
-            lrow.set_selectable(false);
-            lrow.set_activatable(false);
+            lrow.set_selectable(true);
+            lrow.set_activatable(true);
             lrow.set_child(Some(&row_box));
+            self.attach_item_rclick(&lrow, entry, is_trash, {
+                let lb_sel = list.clone();
+                let r_sel = lrow.clone();
+                Box::new(move || lb_sel.select_row(Some(&r_sel)))
+            });
+            if selected_opt.as_deref() == Some(entry.path.as_path()) {
+                to_select = Some(lrow.clone());
+            }
+            list_rows.push((entry.path.clone(), lrow.clone()));
             list.append(&lrow);
         }
 
+        if let Some(r) = to_select {
+            list.select_row(Some(&r));
+        }
+        *self.selection_container.borrow_mut() = SelectionContainer::List(list.clone(), list_rows);
         self.content_box.append(&list);
     }
 
     fn render_flow(&self, rows: &[FlatRow], selected_opt: Option<PathBuf>, is_icons: bool) {
         let flow = FlowBox::new();
-        flow.set_selection_mode(gtk4::SelectionMode::None);
+        flow.set_selection_mode(gtk4::SelectionMode::Single);
+        flow.set_activate_on_single_click(false);
         flow.set_homogeneous(true);
         flow.set_valign(Align::Start);
-        flow.set_max_children_per_line(14);
+        flow.set_max_children_per_line(16);
         flow.set_row_spacing(2);
-        flow.set_column_spacing(2);
+        flow.set_column_spacing(4);
         flow.set_margin_start(4);
         flow.set_margin_end(4);
         flow.set_margin_top(4);
         flow.set_margin_bottom(4);
 
+        {
+            let st_sel = self.state.clone();
+            let cb_sel = self.callbacks.clone();
+            flow.connect_selected_children_changed(move |fb| {
+                let entry_opt = fb.selected_children().first().and_then(|c| {
+                    let idx = c.index();
+                    if idx >= 0 {
+                        st_sel
+                            .borrow()
+                            .visible_rows
+                            .get(idx as usize)
+                            .map(|r| r.entry.clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(entry) = entry_opt {
+                    st_sel.borrow_mut().selected_path = Some(entry.path.clone());
+                    (cb_sel.on_focus)();
+                    (cb_sel.on_selection_changed)(Some(entry));
+                } else {
+                    st_sel.borrow_mut().selected_path = None;
+                    (cb_sel.on_selection_changed)(None);
+                }
+            });
+        }
+
+        {
+            let st_act = self.state.clone();
+            let cb_act = self.callbacks.clone();
+            flow.connect_child_activated(move |_, child| {
+                let idx = child.index();
+                if idx >= 0 {
+                    let entry_opt = st_act
+                        .borrow()
+                        .visible_rows
+                        .get(idx as usize)
+                        .map(|r| r.entry.clone());
+                    if let Some(entry) = entry_opt {
+                        if entry.is_dir {
+                            (cb_act.on_navigate)(entry.path);
+                        } else {
+                            (cb_act.on_open_file)(entry.path);
+                        }
+                    }
+                }
+            });
+        }
+
         let is_trash = self.state.borrow().is_trash;
-        let mut widgets_vec = self.row_widgets.borrow_mut();
+        let mut flow_items: Vec<(PathBuf, FlowBoxChild)> = Vec::with_capacity(rows.len());
+        let mut to_select: Option<FlowBoxChild> = None;
 
         for row_data in rows {
             let entry = &row_data.entry;
             let cell = if is_icons {
-                let b = GtkBox::new(Orientation::Vertical, 3);
+                let b = GtkBox::new(Orientation::Vertical, 2);
                 b.add_css_class("typer-icon-cell");
-                b.set_width_request(82);
-                b.set_halign(Align::Center);
+                b.set_width_request(76);
                 let img = Image::from_icon_name(icon_name_for(entry));
-                img.set_pixel_size(44);
+                img.set_pixel_size(38);
                 img.set_halign(Align::Center);
                 let lbl = Label::new(Some(&entry.name));
-                lbl.set_max_width_chars(12);
-                lbl.set_width_chars(11);
+                lbl.set_max_width_chars(11);
                 lbl.set_wrap(true);
                 lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
                 lbl.set_lines(2);
@@ -765,7 +898,7 @@ impl FilePane {
             } else {
                 let b = GtkBox::new(Orientation::Horizontal, 5);
                 b.add_css_class("typer-row");
-                b.set_width_request(156);
+                b.set_width_request(152);
                 let img = Image::from_icon_name(icon_name_for(entry));
                 img.set_pixel_size(16);
                 let lbl = Label::new(Some(&entry.name));
@@ -776,86 +909,46 @@ impl FilePane {
                 b
             };
 
+            let fchild = FlowBoxChild::new();
+            fchild.set_child(Some(&cell));
+            self.attach_item_rclick(&fchild, entry, is_trash, {
+                let fb_sel = flow.clone();
+                let c_sel = fchild.clone();
+                Box::new(move || fb_sel.select_child(&c_sel))
+            });
             if selected_opt.as_deref() == Some(entry.path.as_path()) {
-                cell.add_css_class("typer-row-selected");
+                to_select = Some(fchild.clone());
             }
-            self.attach_item_gestures(&cell, entry, is_trash);
-            widgets_vec.push((entry.path.clone(), cell.clone()));
-            flow.insert(&cell, -1);
+            flow_items.push((entry.path.clone(), fchild.clone()));
+            flow.insert(&fchild, -1);
         }
 
+        if let Some(c) = to_select {
+            flow.select_child(&c);
+        }
+        *self.selection_container.borrow_mut() = SelectionContainer::Flow(flow.clone(), flow_items);
         self.content_box.append(&flow);
     }
 
-    fn attach_item_gestures(&self, widget: &GtkBox, entry: &FileEntry, is_trash: bool) {
-        let click = GestureClick::new();
-        click.set_button(1);
-        let entry_c = entry.clone();
-        let st_c = self.state.clone();
-        let rw_c = self.row_widgets.clone();
-        let sel_cb = self.callbacks.on_selection_changed.clone();
-        let nav_cb = self.callbacks.on_navigate.clone();
-        let open_cb = self.callbacks.on_open_file.clone();
-        let focus_cb = self.callbacks.on_focus.clone();
-        let root_c = self.root.clone();
-
-        click.connect_pressed(move |gesture, n_press, _, _| {
-            gesture.set_state(gtk4::EventSequenceState::Claimed);
-            focus_cb();
-            if !root_c.is_focus() {
-                root_c.grab_focus();
-            }
-
-            let now = Instant::now();
-            let is_double = {
-                let mut st = st_c.borrow_mut();
-                let dbl = n_press >= 2
-                    || st
-                        .last_click
-                        .as_ref()
-                        .map(|(t, p)| {
-                            p == &entry_c.path && now.duration_since(*t) <= Duration::from_millis(450)
-                        })
-                        .unwrap_or(false);
-                st.selected_path = Some(entry_c.path.clone());
-                st.last_click = if dbl {
-                    None
-                } else {
-                    Some((now, entry_c.path.clone()))
-                };
-                dbl
-            };
-
-            for (p, w) in rw_c.borrow().iter() {
-                if p == &entry_c.path {
-                    w.add_css_class("typer-row-selected");
-                } else {
-                    w.remove_css_class("typer-row-selected");
-                }
-            }
-
-            sel_cb(Some(entry_c.clone()));
-            if is_double {
-                if entry_c.is_dir {
-                    nav_cb(entry_c.path.clone());
-                } else {
-                    open_cb(entry_c.path.clone());
-                }
-            }
-        });
-        widget.add_controller(click);
-
-        // Right-click rectangular opacity-respecting context menu
+    fn attach_item_rclick<W: IsA<gtk4::Widget>>(
+        &self,
+        widget: &W,
+        entry: &FileEntry,
+        is_trash: bool,
+        select_item: Box<dyn Fn()>,
+    ) {
         let rclick = GestureClick::new();
         rclick.set_button(3);
         let entry_r = entry.clone();
         let st_r = self.state.clone();
-        let rw_r = self.row_widgets.clone();
         let cb_r = self.callbacks.clone();
         let widget_weak = widget.downgrade();
+        let root_weak = self.root.downgrade();
+        let active_pop = self.active_popover.clone();
         let dir_path = self.state.borrow().path.clone();
         rclick.connect_pressed(move |gesture, _, x, y| {
             let Some(w) = widget_weak.upgrade() else { return };
+            let Some(root_box) = root_weak.upgrade() else { return };
             gesture.set_state(gtk4::EventSequenceState::Claimed);
             {
                 let mut st = st_r.borrow_mut();
@@ -863,15 +956,19 @@ impl FilePane {
                 st.selected_path = Some(entry_r.path.clone());
             }
             (cb_r.on_focus)();
-            for (p, row_w) in rw_r.borrow().iter() {
-                if p == &entry_r.path {
-                    row_w.add_css_class("typer-row-selected");
-                } else {
-                    row_w.remove_css_class("typer-row-selected");
-                }
-            }
+            select_item();
             (cb_r.on_selection_changed)(Some(entry_r.clone()));
-            show_item_context_popover(&w, x, y, &entry_r, &dir_path, is_trash, &cb_r);
+            let (rx, ry) = map_point_to_root(&w, &root_box, x, y);
+            show_item_context_popover(
+                &root_box,
+                &active_pop,
+                rx,
+                ry,
+                &entry_r,
+                &dir_path,
+                is_trash,
+                &cb_r,
+            );
         });
         widget.add_controller(rclick);
     }
@@ -913,17 +1010,51 @@ fn flatten_rows(
     }
 }
 
-fn new_rect_popover(parent: &impl IsA<gtk4::Widget>, x: f64, y: f64) -> (Popover, GtkBox) {
+fn map_point_to_root(
+    source: &impl IsA<gtk4::Widget>,
+    root_box: &GtkBox,
+    x: f64,
+    y: f64,
+) -> (f64, f64) {
+    source
+        .compute_point(
+            root_box,
+            &gtk4::graphene::Point::new(x as f32, y as f32),
+        )
+        .map(|p| (f64::from(p.x()), f64::from(p.y())))
+        .unwrap_or((x, y))
+}
+
+fn new_rect_popover(
+    parent: &GtkBox,
+    active_slot: &Rc<RefCell<Option<Popover>>>,
+    x: f64,
+    y: f64,
+) -> (Popover, GtkBox) {
+    if let Some(prev) = active_slot.borrow_mut().take() {
+        prev.popdown();
+        if prev.parent().is_some() {
+            prev.unparent();
+        }
+    }
+
     let pop = Popover::new();
     pop.set_parent(parent);
     pop.set_has_arrow(false);
+    pop.set_autohide(true);
     pop.add_css_class("typer-context-menu");
-    pop.set_pointing_to(Some(&gdk4::Rectangle::new(x as i32, y as i32, 1, 1)));
-    pop.connect_closed(|p| {
+    pop.set_pointing_to(Some(&gdk4::Rectangle::new(x.round() as i32, y.round() as i32, 1, 1)));
+    let slot_cl = active_slot.clone();
+    pop.connect_closed(move |p| {
+        let is_current = slot_cl.borrow().as_ref() == Some(p);
+        if is_current {
+            slot_cl.borrow_mut().take();
+        }
         if p.parent().is_some() {
             p.unparent();
         }
     });
+    *active_slot.borrow_mut() = Some(pop.clone());
 
     let menu = GtkBox::new(Orientation::Vertical, 1);
     menu.set_width_request(210);
@@ -955,8 +1086,10 @@ fn append_menu_row(pop: &Popover, menu: &GtkBox, label: &str, accel: Option<&str
     menu.append(&btn);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_item_context_popover(
     parent: &GtkBox,
+    active_slot: &Rc<RefCell<Option<Popover>>>,
     x: f64,
     y: f64,
     entry: &FileEntry,
@@ -964,7 +1097,7 @@ fn show_item_context_popover(
     is_trash: bool,
     cb: &PaneCallbacks,
 ) {
-    let (pop, menu) = new_rect_popover(parent, x, y);
+    let (pop, menu) = new_rect_popover(parent, active_slot, x, y);
 
     if is_trash {
         let rp = entry.path.clone();
@@ -1124,7 +1257,8 @@ fn show_item_context_popover(
 
 #[allow(clippy::too_many_arguments)]
 fn show_bg_context_popover(
-    parent: &ScrolledWindow,
+    parent: &GtkBox,
+    active_slot: &Rc<RefCell<Option<Popover>>>,
     x: f64,
     y: f64,
     current_dir: &Path,
@@ -1133,7 +1267,7 @@ fn show_bg_context_popover(
     cb: &PaneCallbacks,
     pane_weak: std::rc::Weak<FilePane>,
 ) {
-    let (pop, menu) = new_rect_popover(parent, x, y);
+    let (pop, menu) = new_rect_popover(parent, active_slot, x, y);
 
     if !is_trash {
         let nf_dir = current_dir.to_path_buf();
@@ -1178,6 +1312,26 @@ fn show_bg_context_popover(
             Box::new(move || term_cb(term_dir.clone())),
         );
 
+        menu.append(&Separator::new(Orientation::Horizontal));
+    } else {
+        let pw_empty = pane_weak.clone();
+        let st_empty = cb.on_status.clone();
+        let err_empty = cb.on_error.clone();
+        append_menu_row(
+            &pop,
+            &menu,
+            "Empty Trash",
+            None,
+            Box::new(move || match vfs::empty_trash() {
+                Ok(()) => {
+                    if let Some(p) = pw_empty.upgrade() {
+                        p.refresh(true);
+                    }
+                    st_empty("Trash emptied".into());
+                }
+                Err(e) => err_empty("Empty Trash Failed".into(), e.to_string()),
+            }),
+        );
         menu.append(&Separator::new(Orientation::Horizontal));
     }
 

@@ -281,6 +281,13 @@ pub fn build_main_window(app: &Application) {
     let rebuild_tabs_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
     let create_tab_slot: Rc<RefCell<Option<Rc<dyn Fn(PathBuf)>>>> = Rc::new(RefCell::new(None));
     let toggle_hidden_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+    let cached_devices: Rc<RefCell<Vec<kdeconnect::KdeDevice>>> = Rc::new(RefCell::new(Vec::new()));
+    {
+        let cd = cached_devices.clone();
+        kdeconnect::list_devices_async(move |devs| {
+            *cd.borrow_mut() = devs;
+        });
+    }
 
     let active_tab_fn: Rc<dyn Fn() -> Rc<FmTabPage>> = {
         let t = tabs.clone();
@@ -465,6 +472,8 @@ pub fn build_main_window(app: &Application) {
                 let ct_cb = ct_slot.clone();
                 let th_cb = th_slot.clone();
                 let tm_cb = tm_slot.clone();
+                let devs_sel = cached_devices.clone();
+                let devs_ctx = cached_devices.clone();
 
                 let ip = ip_slot.clone();
                 let status_sel = status_ref.clone();
@@ -541,7 +550,7 @@ pub fn build_main_window(app: &Application) {
                             }
                             match entry_opt {
                                 Some(entry) => {
-                                    let devs = kdeconnect::list_devices();
+                                    let devs = devs_sel.borrow().clone();
                                     let lp_r = lp_open.clone();
                                     let rp_r = rp_open.clone();
                                     let al_r = al_open.clone();
@@ -707,16 +716,13 @@ pub fn build_main_window(app: &Application) {
                             "Create Empty File",
                             "File name",
                             "untitled.txt",
-                            Rc::new(move |name| {
-                                let target = dir.join(&name);
-                                match std::fs::write(&target, b"") {
-                                    Ok(()) => {
-                                        h.borrow_mut().push(UndoAction::Created { path: target });
-                                        r();
-                                        s(format!("Created {}", name));
-                                    }
-                                    Err(e) => er("Create File Failed".into(), e.to_string()),
+                            Rc::new(move |name| match vfs::create_file(&dir, &name, "") {
+                                Ok(created) => {
+                                    h.borrow_mut().push(UndoAction::Created { path: created });
+                                    r();
+                                    s(format!("Created {}", name));
                                 }
+                                Err(e) => er("Create File Failed".into(), e.to_string()),
                             }),
                         );
                     }),
@@ -735,7 +741,7 @@ pub fn build_main_window(app: &Application) {
                     }),
                     on_status: status_ref.clone(),
                     on_error: err_ref.clone(),
-                    get_devices: Rc::new(kdeconnect::list_devices),
+                    get_devices: Rc::new(move || devs_ctx.borrow().clone()),
                 }
             };
 
@@ -1053,16 +1059,13 @@ pub fn build_main_window(app: &Application) {
                 "Create Empty File",
                 "File name",
                 "untitled.txt",
-                Rc::new(move |name| {
-                    let target = dir.join(&name);
-                    match std::fs::write(&target, b"") {
-                        Ok(()) => {
-                            h.borrow_mut().push(UndoAction::Created { path: target });
-                            r();
-                            s(format!("Created {}", name));
-                        }
-                        Err(e) => e_cb("Create File Failed".into(), e.to_string()),
+                Rc::new(move |name| match vfs::create_file(&dir, &name, "") {
+                    Ok(created) => {
+                        h.borrow_mut().push(UndoAction::Created { path: created });
+                        r();
+                        s(format!("Created {}", name));
                     }
+                    Err(e) => e_cb("Create File Failed".into(), e.to_string()),
                 }),
             );
         })
@@ -1089,6 +1092,9 @@ pub fn build_main_window(app: &Application) {
         let sync = sync_window_summary.clone();
         Rc::new(move |mode| {
             let p = ap();
+            if p.state.borrow().view_mode == mode {
+                return;
+            }
             p.state.borrow_mut().view_mode = mode;
             p.refresh(true);
             sync();
@@ -1391,15 +1397,18 @@ pub fn build_main_window(app: &Application) {
         let sb = sidebar.clone();
         let cbs = sidebar_callbacks.clone();
         let st = set_status.clone();
+        let cd = cached_devices.clone();
         register_action(
             "refresh-devices",
             Rc::new(move || {
                 let sb2 = sb.clone();
                 let cbs2 = cbs.clone();
                 let st2 = st.clone();
+                let cd2 = cd.clone();
                 st("Refreshing devices…".into());
                 kdeconnect::list_devices_async(move |devs| {
                     let n = devs.len();
+                    *cd2.borrow_mut() = devs.clone();
                     sb2.populate_kde_devices(devs, &cbs2);
                     st2(format!("Found {} paired device(s)", n));
                 });

@@ -361,7 +361,14 @@ pub fn show_properties_dialog(
     let rows = [
         ("Name", entry.name.clone()),
         ("Path", entry.path.to_string_lossy().to_string()),
-        ("Type", entry.mime_label.clone()),
+        (
+            "Type",
+            if entry.is_symlink {
+                format!("{} (Symlink)", entry.mime_label)
+            } else {
+                entry.mime_label.clone()
+            },
+        ),
         ("Size", vfs::format_bytes(entry.size)),
         ("Modified", vfs::format_date(entry.modified_secs)),
         ("Mode", vfs::format_permissions(entry.mode, entry.is_dir)),

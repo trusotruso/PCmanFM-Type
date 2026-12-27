@@ -381,45 +381,69 @@ window.typer-window {{
 {bg_rules}
 
 /* Compact PCManFM chrome & sidebar density */
-.typer-menubar item {{
-    padding: 2px 7px;
+menubar.typer-menubar {{
     min-height: 22px;
+}}
+
+menubar.typer-menubar > item {{
+    padding: 1px 6px;
+    min-height: 20px;
+}}
+
+.typer-chrome {{
+    min-height: 26px;
 }}
 
 .typer-chrome button,
-.typer-chrome togglebutton {{
-    min-height: 24px;
-    min-width: 24px;
-    padding: 2px 5px;
+.typer-chrome button.image-button,
+.typer-chrome .linked > button {{
+    min-height: 20px;
+    min-width: 20px;
+    padding: 1px 4px;
 }}
 
 .typer-sidebar dropdown > button {{
-    min-height: 24px;
-    padding: 2px 6px;
+    min-height: 22px;
+    padding: 1px 6px;
 }}
 
 .typer-sidebar button.flat {{
-    min-height: 22px;
-    padding: 2px 6px;
+    min-height: 18px;
+    padding: 1px 5px;
 }}
 
 /* Crisp rectangular right-click menu matching window opacity */
-popover.typer-context-menu > contents {{
-    background-color: {menu_bg};
-    border: 1px solid @borders;
-    border-radius: 2px;
-    padding: 3px;
-    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.38);
+popover.typer-context-menu,
+popover.typer-context-menu.background {{
+    background-color: transparent;
+    background-image: none;
+    border-radius: 0px;
 }}
 
+popover.typer-context-menu > arrow {{
+    background: none;
+    border: none;
+}}
+
+popover.typer-context-menu > contents,
+popover.typer-context-menu.background > contents {{
+    background-color: {menu_bg};
+    background-image: none;
+    border: 1px solid @borders;
+    border-radius: 0px;
+    padding: 2px;
+    box-shadow: 0 3px 12px rgba(0, 0, 0, 0.36);
+}}
+
+popover.typer-context-menu button,
 popover.typer-context-menu button.flat {{
     min-height: 22px;
-    padding: 3px 10px;
-    border-radius: 2px;
+    padding: 2px 10px;
+    border-radius: 0px;
 }}
 
 popover.typer-context-menu button.flat:hover {{
-    background-color: alpha({accent}, 0.22);
+    background-color: alpha({accent}, 0.24);
 }}
 
 .typer-tabbar {{
@@ -468,22 +492,37 @@ popover.typer-context-menu button.flat:hover {{
 }}
 
 .typer-row {{
-    padding: {row_pad}px 6px;
-    border-radius: 3px;
+    padding: {row_pad}px 5px;
+    border-radius: 2px;
 }}
 
 .typer-icon-cell {{
     padding: 3px 2px;
-    border-radius: 3px;
+    border-radius: 2px;
+}}
+
+.typer-window flowboxchild {{
+    padding: 1px;
+    margin: 0px;
+    border-radius: 2px;
+}}
+
+.typer-window list.typer-list > row {{
+    padding: 0px 2px;
+    margin: 0px;
+    min-height: 20px;
 }}
 
 .typer-row:hover,
-.typer-icon-cell:hover {{
+.typer-icon-cell:hover,
+.typer-window flowboxchild:hover {{
     background-color: alpha(@theme_fg_color, 0.06);
 }}
 
 .typer-row:selected,
-.typer-row-selected {{
+.typer-row-selected,
+.typer-window flowboxchild:selected,
+.typer-window list.typer-list > row:selected {{
     background-color: alpha({accent}, 0.24);
 }}
 
@@ -562,7 +601,7 @@ pub fn install_provider(provider: &CssProvider) {
         gtk4::style_context_add_provider_for_display(
             &display,
             provider,
-            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            gtk4::STYLE_PROVIDER_PRIORITY_USER + 1,
         );
     }
 }

@@ -128,6 +128,7 @@ impl ViewMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum ThemeMode {
     System,
     Light,
@@ -153,12 +154,14 @@ pub struct FmAutorunChoice {
 pub struct FmDesktopConfig {
     pub wallpaper_mode: FmWallpaperMode,
     pub wallpaper: String,
+    #[allow(dead_code)]
     pub wallpapers: Vec<String>,
     pub wallpaper_common: bool,
     pub desktop_bg: String,
     pub desktop_fg: String,
     pub desktop_shadow: String,
     pub desktop_font: String,
+    #[allow(dead_code)]
     pub folder: Option<String>,
     pub show_wm_menu: bool,
     pub show_documents: bool,
@@ -646,6 +649,7 @@ pub struct GtkConfig {
     pub icon_theme_name: String,
     pub cursor_theme_name: String,
     pub enable_animations: bool,
+    #[allow(dead_code)]
     pub toolbar_style: ToolbarStyle,
     pub compact_density: bool,
     pub accent_hex: String,

@@ -35,15 +35,15 @@ pub struct Sidebar {
 impl Sidebar {
     pub fn new(initial_mode: FmSidePaneMode, callbacks: SidebarCallbacks) -> Rc<Self> {
         let root = GtkBox::new(Orientation::Vertical, 0);
-        root.set_width_request(210);
+        root.set_width_request(140);
         root.add_css_class("typer-sidebar");
 
         // Compact PCManFM side-pane mode selector dropdown (Places / Directory Tree)
         let mode_bar = GtkBox::new(Orientation::Horizontal, 4);
-        mode_bar.set_margin_start(6);
-        mode_bar.set_margin_end(6);
-        mode_bar.set_margin_top(6);
-        mode_bar.set_margin_bottom(4);
+        mode_bar.set_margin_start(4);
+        mode_bar.set_margin_end(4);
+        mode_bar.set_margin_top(2);
+        mode_bar.set_margin_bottom(2);
 
         let mode_dropdown = DropDown::from_strings(&["Places", "Directory Tree"]);
         mode_dropdown.set_hexpand(true);
@@ -60,23 +60,17 @@ impl Sidebar {
         places_scroller.set_vexpand(true);
         places_scroller.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
 
-        let places_content = GtkBox::new(Orientation::Vertical, 4);
-        places_content.set_margin_start(6);
-        places_content.set_margin_end(6);
-        places_content.set_margin_top(6);
-        places_content.set_margin_bottom(8);
+        let places_content = GtkBox::new(Orientation::Vertical, 2);
+        places_content.set_margin_start(4);
+        places_content.set_margin_end(4);
+        places_content.set_margin_top(2);
+        places_content.set_margin_bottom(4);
 
-        let places_hdr = Label::new(Some("Places"));
-        places_hdr.set_halign(Align::Start);
-        places_hdr.add_css_class("typer-muted");
-        places_hdr.set_margin_start(6);
-        places_content.append(&places_hdr);
-
-        let places_box = GtkBox::new(Orientation::Vertical, 1);
+        let places_box = GtkBox::new(Orientation::Vertical, 0);
         places_content.append(&places_box);
 
         let kde_header = GtkBox::new(Orientation::Horizontal, 4);
-        kde_header.set_margin_top(6);
+        kde_header.set_margin_top(4);
         let kde_title = Label::new(Some("Devices"));
         kde_title.set_halign(Align::Start);
         kde_title.set_hexpand(true);
@@ -470,8 +464,10 @@ fn render_kde_list(container: &GtkBox, devices: Vec<KdeDevice>, callbacks: Sideb
             } else {
                 "Connected"
             }
-        } else {
+        } else if dev.paired {
             "Offline"
+        } else {
+            "Unpaired"
         }));
         state_lbl.set_hexpand(true);
         state_lbl.set_halign(Align::Start);

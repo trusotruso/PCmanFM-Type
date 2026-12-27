@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, Entry, Label, Orientation, ScrolledWindow, TextBuffer, TextView,
+    Align, Box as GtkBox, Button, Entry, Label, Orientation, ScrolledWindow, TextView,
 };
 
 /// Embedded terminal drawer synced to the active file pane's working directory.
@@ -14,8 +14,6 @@ pub struct TerminalDrawer {
     pub root: GtkBox,
     cwd: Rc<RefCell<PathBuf>>,
     cwd_label: Label,
-    #[cfg(not(feature = "vte-terminal"))]
-    buffer: TextBuffer,
     #[cfg(not(feature = "vte-terminal"))]
     input: Entry,
 }
@@ -158,7 +156,6 @@ impl TerminalDrawer {
                 root,
                 cwd,
                 cwd_label,
-                buffer,
                 input,
             }
         }
@@ -176,7 +173,7 @@ impl TerminalDrawer {
 }
 
 #[cfg(not(feature = "vte-terminal"))]
-fn append_line(buf: &TextBuffer, text: &str) {
+fn append_line(buf: &gtk4::TextBuffer, text: &str) {
     let mut end = buf.end_iter();
     buf.insert(&mut end, text);
 }

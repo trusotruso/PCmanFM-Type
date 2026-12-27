@@ -35,10 +35,6 @@ impl HistoryManager {
         }
     }
 
-    pub fn can_undo(&self) -> bool {
-        !self.undo_stack.is_empty()
-    }
-
     pub fn undo(&mut self) -> Result<Option<String>> {
         let Some(action) = self.undo_stack.pop() else {
             return Ok(None);

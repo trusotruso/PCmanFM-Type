@@ -96,7 +96,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     <div
       ref={ref}
       style={{ left: Math.max(8, clampedX), top: Math.max(8, clampedY) }}
-      className="fixed z-50 w-52 py-1 rounded-lg fm-popover select-none"
+      className="fixed z-50 w-52 py-1 rounded-none fm-popover select-none"
     >
       {targetNode ? (
         <>
