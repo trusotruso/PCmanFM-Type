@@ -1024,7 +1024,7 @@ impl FilePane {
                 let uri = format!("{}\r\n", gio::File::for_path(&drag_path).uri());
                 Some(gdk4::ContentProvider::for_bytes(
                     "text/uri-list",
-                    &glib::Bytes::from(uri.into_bytes()),
+                    &glib::Bytes::from(uri.as_bytes()),
                 ))
             });
             let vis_drag = visual.clone();
@@ -1416,6 +1416,7 @@ fn show_item_context_popover(
                     let fp = entry.path.clone();
                     let er_app = cb.on_error.clone();
                     let app_name = app.name().to_string();
+                    let app_name_cl = app_name.clone();
                     append_menu_row(
                         &pop,
                         &menu,
@@ -1424,7 +1425,7 @@ fn show_item_context_popover(
                         Box::new(move || {
                             let file = gio::File::for_path(&fp);
                             if let Err(e) = app.launch(&[file], gio::AppLaunchContext::NONE) {
-                                er_app(format!("Open With {} Failed", app_name), e.to_string());
+                                er_app(format!("Open With {} Failed", app_name_cl), e.to_string());
                             }
                         }),
                     );
