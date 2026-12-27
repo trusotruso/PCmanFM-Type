@@ -20,6 +20,7 @@ use crate::volume_manager;
 pub struct SidebarCallbacks {
     pub on_navigate: Rc<dyn Fn(PathBuf)>,
     pub on_open_trash: Rc<dyn Fn()>,
+    pub on_drop_files: Rc<dyn Fn(Vec<PathBuf>, PathBuf, bool)>,
     pub on_status: Rc<dyn Fn(String)>,
     pub on_error: Rc<dyn Fn(String, String)>,
 }
@@ -38,12 +39,12 @@ impl Sidebar {
         root.set_width_request(140);
         root.add_css_class("typer-sidebar");
 
-        // Compact PCManFM side-pane mode selector dropdown (Places / Directory Tree)
+        // PCManFM side-pane mode selector dropdown (Places / Directory Tree)
         let mode_bar = GtkBox::new(Orientation::Horizontal, 4);
-        mode_bar.set_margin_start(4);
-        mode_bar.set_margin_end(4);
-        mode_bar.set_margin_top(2);
-        mode_bar.set_margin_bottom(2);
+        mode_bar.set_margin_start(6);
+        mode_bar.set_margin_end(6);
+        mode_bar.set_margin_top(4);
+        mode_bar.set_margin_bottom(4);
 
         let mode_dropdown = DropDown::from_strings(&["Places", "Directory Tree"]);
         mode_dropdown.set_hexpand(true);
@@ -55,22 +56,22 @@ impl Sidebar {
         let mode_stack = Stack::new();
         mode_stack.set_vexpand(true);
 
-        // ── Places view (Places -> Devices -> Bookmarks, matching PCManFM) ────
+        // ── Places view (Places -> Volumes -> Bookmarks -> Devices) ─────────
         let places_scroller = ScrolledWindow::new();
         places_scroller.set_vexpand(true);
         places_scroller.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
 
         let places_content = GtkBox::new(Orientation::Vertical, 2);
-        places_content.set_margin_start(4);
-        places_content.set_margin_end(4);
-        places_content.set_margin_top(2);
-        places_content.set_margin_bottom(4);
+        places_content.set_margin_start(5);
+        places_content.set_margin_end(5);
+        places_content.set_margin_top(4);
+        places_content.set_margin_bottom(6);
 
-        let places_box = GtkBox::new(Orientation::Vertical, 0);
+        let places_box = GtkBox::new(Orientation::Vertical, 1);
         places_content.append(&places_box);
 
         let kde_header = GtkBox::new(Orientation::Horizontal, 4);
-        kde_header.set_margin_top(4);
+        kde_header.set_margin_top(8);
         let kde_title = Label::new(Some("Devices"));
         kde_title.set_halign(Align::Start);
         kde_title.set_hexpand(true);
@@ -187,6 +188,7 @@ impl Sidebar {
         for (label, icon, path_opt) in entries {
             let Some(path) = path_opt else { continue };
             let btn = place_button(label, icon);
+            attach_folder_drop(&btn, path.clone(), callbacks.on_drop_files.clone());
             let nav = callbacks.on_navigate.clone();
             btn.connect_clicked(move |_| nav(path.clone()));
             self.places_box.append(&btn);
@@ -216,6 +218,7 @@ impl Sidebar {
         for (label, icon, path_opt) in extra {
             let Some(path) = path_opt else { continue };
             let btn = place_button(label, icon);
+            attach_folder_drop(&btn, path.clone(), callbacks.on_drop_files.clone());
             let nav = callbacks.on_navigate.clone();
             btn.connect_clicked(move |_| nav(path.clone()));
             self.places_box.append(&btn);
@@ -230,12 +233,13 @@ impl Sidebar {
             vol_hdr.set_halign(Align::Start);
             vol_hdr.add_css_class("typer-muted");
             vol_hdr.set_margin_start(6);
-            vol_hdr.set_margin_top(6);
+            vol_hdr.set_margin_top(8);
             self.places_box.append(&vol_hdr);
             for vol in volumes {
                 let btn = place_button(&vol.name, "drive-removable-media");
                 let nav = callbacks.on_navigate.clone();
                 let target = vol.root_path.clone();
+                attach_folder_drop(&btn, target.clone(), callbacks.on_drop_files.clone());
                 btn.connect_clicked(move |_| nav(target.clone()));
                 self.places_box.append(&btn);
             }
@@ -247,12 +251,13 @@ impl Sidebar {
             bm_hdr.set_halign(Align::Start);
             bm_hdr.add_css_class("typer-muted");
             bm_hdr.set_margin_start(6);
-            bm_hdr.set_margin_top(6);
+            bm_hdr.set_margin_top(8);
             self.places_box.append(&bm_hdr);
             for bm in user_bookmarks {
                 let btn = place_button(&bm.label, "folder");
                 let nav = callbacks.on_navigate.clone();
                 let target = bm.path.clone();
+                attach_folder_drop(&btn, target.clone(), callbacks.on_drop_files.clone());
                 btn.connect_clicked(move |_| nav(target.clone()));
                 self.places_box.append(&btn);
             }
@@ -361,8 +366,66 @@ impl Sidebar {
     }
 }
 
+fn attach_folder_drop(
+    btn: &Button,
+    dest_dir: PathBuf,
+    on_drop: Rc<dyn Fn(Vec<PathBuf>, PathBuf, bool)>,
+) {
+    let drop_target = gtk4::DropTarget::new(
+        gdk4::FileList::static_type(),
+        gdk4::DragAction::MOVE | gdk4::DragAction::COPY,
+    );
+    drop_target.set_types(&[gdk4::FileList::static_type(), gio::File::static_type()]);
+    let btn_enter = btn.clone();
+    drop_target.connect_enter(move |target, _, _| {
+        btn_enter.add_css_class("typer-drop-hover");
+        target
+            .current_drop()
+            .map(|d| {
+                let acts = d.actions();
+                if acts.contains(gdk4::DragAction::MOVE) {
+                    gdk4::DragAction::MOVE
+                } else if acts.contains(gdk4::DragAction::COPY) {
+                    gdk4::DragAction::COPY
+                } else {
+                    gdk4::DragAction::empty()
+                }
+            })
+            .unwrap_or(gdk4::DragAction::MOVE)
+    });
+    let btn_leave = btn.clone();
+    drop_target.connect_leave(move |_| {
+        btn_leave.remove_css_class("typer-drop-hover");
+    });
+    let btn_drop = btn.clone();
+    drop_target.connect_drop(move |target, value, _, _| {
+        btn_drop.remove_css_class("typer-drop-hover");
+        let paths = extract_dropped_paths(value);
+        if paths.is_empty() {
+            return false;
+        }
+        let is_copy = target
+            .current_drop()
+            .map(|d| !d.actions().contains(gdk4::DragAction::MOVE))
+            .unwrap_or(false);
+        on_drop(paths, dest_dir.clone(), is_copy);
+        true
+    });
+    btn.add_controller(drop_target);
+}
+
+fn extract_dropped_paths(value: &glib::Value) -> Vec<PathBuf> {
+    if let Ok(list) = value.get::<gdk4::FileList>() {
+        return list.files().into_iter().filter_map(|f| f.path()).collect();
+    }
+    if let Ok(file) = value.get::<gio::File>() {
+        return file.path().into_iter().collect();
+    }
+    Vec::new()
+}
+
 fn place_button(label: &str, icon_name: &str) -> Button {
-    let row = GtkBox::new(Orientation::Horizontal, 7);
+    let row = GtkBox::new(Orientation::Horizontal, 8);
     let img = Image::from_icon_name(icon_name);
     img.set_pixel_size(16);
     let lbl = Label::new(Some(label));

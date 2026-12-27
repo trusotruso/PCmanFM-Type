@@ -87,17 +87,211 @@ impl FileEntry {
         })
     }
 
+    pub fn ext_lower(&self) -> Option<String> {
+        self.path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_lowercase())
+    }
+
     pub fn is_image(&self) -> bool {
         !self.is_dir
             && matches!(
-                self.path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|s| s.to_lowercase())
-                    .as_deref(),
+                self.ext_lower().as_deref(),
                 Some("png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "avif")
             )
     }
+
+    pub fn is_archive(&self) -> bool {
+        if self.is_dir {
+            return false;
+        }
+        let lower = self.name.to_lowercase();
+        lower.ends_with(".tar.gz")
+            || lower.ends_with(".tar.xz")
+            || lower.ends_with(".tar.bz2")
+            || lower.ends_with(".tar.zst")
+            || matches!(
+                self.ext_lower().as_deref(),
+                Some("zip" | "tar" | "tgz" | "txz" | "tbz2" | "7z" | "rar" | "gz" | "xz" | "zst")
+            )
+    }
+
+    pub fn is_desktop_file(&self) -> bool {
+        !self.is_dir && self.ext_lower().as_deref() == Some("desktop")
+    }
+
+    pub fn is_executable(&self) -> bool {
+        !self.is_dir && !self.is_desktop_file() && (self.mode & 0o111) != 0
+    }
+
+    pub fn is_script(&self) -> bool {
+        !self.is_dir
+            && matches!(
+                self.ext_lower().as_deref(),
+                Some("sh" | "bash" | "zsh" | "fish" | "py" | "pl" | "rb" | "appimage")
+            )
+    }
+
+    pub fn is_text_like(&self) -> bool {
+        !self.is_dir
+            && matches!(
+                self.ext_lower().as_deref(),
+                Some(
+                    "txt" | "md" | "rs" | "toml" | "json" | "yaml" | "yml" | "ini" | "conf"
+                        | "cfg" | "css" | "html" | "htm" | "js" | "ts" | "tsx" | "jsx" | "py"
+                        | "sh" | "bash" | "zsh" | "c" | "h" | "cpp" | "hpp" | "log" | "xml"
+                        | "desktop" | "service"
+                )
+            )
+    }
+
+    pub fn mime_essence(&self) -> String {
+        if self.is_dir {
+            return "inode/directory".to_string();
+        }
+        mime_guess::from_path(&self.path)
+            .first()
+            .map(|m| m.essence_str().to_string())
+            .unwrap_or_else(|| {
+                if self.is_text_like() {
+                    "text/plain".to_string()
+                } else {
+                    "application/octet-stream".to_string()
+                }
+            })
+    }
+}
+
+pub fn archive_stem(archive: &Path) -> String {
+    let fname = archive
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "extracted".to_string());
+    let lower = fname.to_lowercase();
+    for suffix in [".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst"] {
+        if lower.ends_with(suffix) && fname.len() > suffix.len() {
+            return fname[..fname.len() - suffix.len()].to_string();
+        }
+    }
+    archive
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "extracted".to_string())
+}
+
+pub fn extract_archive(archive: &Path, into_subfolder: bool) -> Result<PathBuf> {
+    let parent = archive
+        .parent()
+        .ok_or_else(|| TypeRError::ProtectedPath(archive.to_path_buf()))?;
+    let dest = if into_subfolder {
+        let dir = unique_path(parent, &archive_stem(archive));
+        fs::create_dir_all(&dir).map_err(|e| TypeRError::io(&dir, e))?;
+        dir
+    } else {
+        parent.to_path_buf()
+    };
+
+    let lower = archive
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+
+    let status = if lower.ends_with(".zip") {
+        std::process::Command::new("unzip")
+            .args(["-o", "-q"])
+            .arg(archive)
+            .arg("-d")
+            .arg(&dest)
+            .status()
+    } else if lower.ends_with(".tar")
+        || lower.ends_with(".tar.gz")
+        || lower.ends_with(".tgz")
+        || lower.ends_with(".tar.xz")
+        || lower.ends_with(".txz")
+        || lower.ends_with(".tar.bz2")
+        || lower.ends_with(".tbz2")
+        || lower.ends_with(".tar.zst")
+    {
+        std::process::Command::new("tar")
+            .arg("-xf")
+            .arg(archive)
+            .arg("-C")
+            .arg(&dest)
+            .status()
+    } else if lower.ends_with(".7z") || lower.ends_with(".rar") {
+        std::process::Command::new("7z")
+            .arg("x")
+            .arg("-y")
+            .arg(format!("-o{}", dest.display()))
+            .arg(archive)
+            .status()
+    } else if lower.ends_with(".gz") {
+        std::process::Command::new("gzip")
+            .args(["-dk"])
+            .arg(archive)
+            .status()
+    } else if lower.ends_with(".xz") {
+        std::process::Command::new("xz")
+            .args(["-dk"])
+            .arg(archive)
+            .status()
+    } else {
+        std::process::Command::new("tar")
+            .arg("-xf")
+            .arg(archive)
+            .arg("-C")
+            .arg(&dest)
+            .status()
+    }
+    .map_err(|e| TypeRError::io(archive, e))?;
+
+    if !status.success() {
+        return Err(TypeRError::Trash(format!(
+            "Archive extractor exited with status {}",
+            status
+        )));
+    }
+    Ok(dest)
+}
+
+pub fn compress_entry(src: &Path, use_zip: bool) -> Result<PathBuf> {
+    let parent = src
+        .parent()
+        .ok_or_else(|| TypeRError::ProtectedPath(src.to_path_buf()))?;
+    let name = src
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .ok_or_else(|| TypeRError::InvalidName(src.to_string_lossy().to_string()))?;
+
+    let ext = if use_zip { ".zip" } else { ".tar.gz" };
+    let target = unique_path(parent, &format!("{}{}", name, ext));
+
+    let status = if use_zip {
+        std::process::Command::new("zip")
+            .args(["-r", "-q"])
+            .arg(&target)
+            .arg(&name)
+            .current_dir(parent)
+            .status()
+    } else {
+        std::process::Command::new("tar")
+            .args(["-czf"])
+            .arg(&target)
+            .arg(&name)
+            .current_dir(parent)
+            .status()
+    }
+    .map_err(|e| TypeRError::io(&target, e))?;
+
+    if !status.success() {
+        return Err(TypeRError::Trash(format!(
+            "Compressor exited with status {}",
+            status
+        )));
+    }
+    Ok(target)
 }
 
 pub fn list_dir(

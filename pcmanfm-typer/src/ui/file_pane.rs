@@ -4,11 +4,12 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use gio::prelude::*;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, EventControllerKey, FlowBox, FlowBoxChild, GestureClick, Image,
-    Label, ListBox, ListBoxRow, Orientation, Overlay, Popover, ScrolledWindow, SearchEntry,
-    Separator,
+    Align, Box as GtkBox, Button, DragSource, DropTarget, EventControllerKey, FlowBox,
+    FlowBoxChild, GestureClick, Image, Label, ListBox, ListBoxRow, Orientation, Overlay, Popover,
+    ScrolledWindow, SearchEntry, Separator, WidgetPaintable,
 };
 
 use crate::app_config::ViewMode;
@@ -32,6 +33,7 @@ pub struct PaneCallbacks {
     pub on_copy: Rc<dyn Fn(PathBuf)>,
     pub on_cut: Rc<dyn Fn(PathBuf)>,
     pub on_paste: Rc<dyn Fn(PathBuf)>,
+    pub on_drop_files: Rc<dyn Fn(Vec<PathBuf>, PathBuf, bool)>,
     pub on_properties: Rc<dyn Fn(PathBuf)>,
     pub on_new_folder: Rc<dyn Fn(PathBuf)>,
     pub on_new_file: Rc<dyn Fn(PathBuf)>,
@@ -237,6 +239,47 @@ impl FilePane {
             );
         });
         pane.scroller.add_controller(bg_rclick);
+
+        // Background drop target (allows dragging between split panes / external apps)
+        let bg_drop = DropTarget::new(
+            gdk4::FileList::static_type(),
+            gdk4::DragAction::MOVE | gdk4::DragAction::COPY,
+        );
+        bg_drop.set_types(&[gdk4::FileList::static_type(), gio::File::static_type()]);
+        let pane_for_drop = Rc::downgrade(&pane);
+        bg_drop.connect_drop(move |target, value, _, _| {
+            let Some(p) = pane_for_drop.upgrade() else {
+                return false;
+            };
+            if p.state.borrow().is_trash {
+                return false;
+            }
+            let dest_dir = p.state.borrow().path.clone();
+            let paths = extract_dropped_paths(value);
+            if paths.is_empty() {
+                return false;
+            }
+            let is_copy = target
+                .current_drop()
+                .map(|d| !d.actions().contains(gdk4::DragAction::MOVE))
+                .unwrap_or(false);
+            let filtered: Vec<PathBuf> = paths
+                .into_iter()
+                .filter(|src| {
+                    if is_copy {
+                        src != &dest_dir
+                    } else {
+                        src != &dest_dir && src.parent() != Some(dest_dir.as_path())
+                    }
+                })
+                .collect();
+            if filtered.is_empty() {
+                return false;
+            }
+            (p.callbacks.on_drop_files)(filtered, dest_dir, is_copy);
+            true
+        });
+        pane.scroller.add_controller(bg_drop);
 
         // Filter bar events
         let pane_for_filter = Rc::downgrade(&pane);
@@ -789,7 +832,7 @@ impl FilePane {
             lrow.set_selectable(true);
             lrow.set_activatable(true);
             lrow.set_child(Some(&row_box));
-            self.attach_item_rclick(&lrow, entry, is_trash, {
+            self.attach_item_interactions(&lrow, &row_box, entry, is_trash, {
                 let lb_sel = list.clone();
                 let r_sel = lrow.clone();
                 Box::new(move || lb_sel.select_row(Some(&r_sel)))
@@ -814,13 +857,13 @@ impl FilePane {
         flow.set_activate_on_single_click(false);
         flow.set_homogeneous(true);
         flow.set_valign(Align::Start);
-        flow.set_max_children_per_line(16);
-        flow.set_row_spacing(2);
-        flow.set_column_spacing(4);
-        flow.set_margin_start(4);
-        flow.set_margin_end(4);
-        flow.set_margin_top(4);
-        flow.set_margin_bottom(4);
+        flow.set_max_children_per_line(14);
+        flow.set_row_spacing(6);
+        flow.set_column_spacing(8);
+        flow.set_margin_start(8);
+        flow.set_margin_end(8);
+        flow.set_margin_top(8);
+        flow.set_margin_bottom(8);
 
         {
             let st_sel = self.state.clone();
@@ -878,14 +921,14 @@ impl FilePane {
         for row_data in rows {
             let entry = &row_data.entry;
             let cell = if is_icons {
-                let b = GtkBox::new(Orientation::Vertical, 2);
+                let b = GtkBox::new(Orientation::Vertical, 4);
                 b.add_css_class("typer-icon-cell");
-                b.set_width_request(76);
+                b.set_width_request(90);
                 let img = Image::from_icon_name(icon_name_for(entry));
-                img.set_pixel_size(38);
+                img.set_pixel_size(46);
                 img.set_halign(Align::Center);
                 let lbl = Label::new(Some(&entry.name));
-                lbl.set_max_width_chars(11);
+                lbl.set_max_width_chars(13);
                 lbl.set_wrap(true);
                 lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
                 lbl.set_lines(2);
@@ -896,9 +939,9 @@ impl FilePane {
                 b.append(&lbl);
                 b
             } else {
-                let b = GtkBox::new(Orientation::Horizontal, 5);
+                let b = GtkBox::new(Orientation::Horizontal, 6);
                 b.add_css_class("typer-row");
-                b.set_width_request(152);
+                b.set_width_request(170);
                 let img = Image::from_icon_name(icon_name_for(entry));
                 img.set_pixel_size(16);
                 let lbl = Label::new(Some(&entry.name));
@@ -911,7 +954,7 @@ impl FilePane {
 
             let fchild = FlowBoxChild::new();
             fchild.set_child(Some(&cell));
-            self.attach_item_rclick(&fchild, entry, is_trash, {
+            self.attach_item_interactions(&fchild, &cell, entry, is_trash, {
                 let fb_sel = flow.clone();
                 let c_sel = fchild.clone();
                 Box::new(move || fb_sel.select_child(&c_sel))
@@ -930,9 +973,10 @@ impl FilePane {
         self.content_box.append(&flow);
     }
 
-    fn attach_item_rclick<W: IsA<gtk4::Widget>>(
+    fn attach_item_interactions<W: IsA<gtk4::Widget>>(
         &self,
         widget: &W,
+        visual: &GtkBox,
         entry: &FileEntry,
         is_trash: bool,
         select_item: Box<dyn Fn()>,
@@ -971,6 +1015,80 @@ impl FilePane {
             );
         });
         widget.add_controller(rclick);
+
+        if !is_trash {
+            let drag_src = DragSource::new();
+            drag_src.set_actions(gdk4::DragAction::MOVE | gdk4::DragAction::COPY);
+            let drag_path = entry.path.clone();
+            drag_src.connect_prepare(move |_, _, _| {
+                let uri = format!("{}\r\n", gio::File::for_path(&drag_path).uri());
+                Some(gdk4::ContentProvider::for_bytes(
+                    "text/uri-list",
+                    &glib::Bytes::from(uri.into_bytes()),
+                ))
+            });
+            let vis_drag = visual.clone();
+            drag_src.connect_drag_begin(move |src, _| {
+                let paintable = WidgetPaintable::new(Some(&vis_drag));
+                src.set_icon(Some(&paintable), 16, 16);
+            });
+            widget.add_controller(drag_src);
+
+            if entry.is_dir {
+                let folder_drop = DropTarget::new(
+                    gdk4::FileList::static_type(),
+                    gdk4::DragAction::MOVE | gdk4::DragAction::COPY,
+                );
+                folder_drop.set_types(&[gdk4::FileList::static_type(), gio::File::static_type()]);
+                let vis_enter = visual.clone();
+                folder_drop.connect_enter(move |target, _, _| {
+                    vis_enter.add_css_class("typer-drop-hover");
+                    target
+                        .current_drop()
+                        .map(|d| {
+                            let acts = d.actions();
+                            if acts.contains(gdk4::DragAction::MOVE) {
+                                gdk4::DragAction::MOVE
+                            } else if acts.contains(gdk4::DragAction::COPY) {
+                                gdk4::DragAction::COPY
+                            } else {
+                                gdk4::DragAction::empty()
+                            }
+                        })
+                        .unwrap_or(gdk4::DragAction::MOVE)
+                });
+                let vis_leave = visual.clone();
+                folder_drop.connect_leave(move |_| {
+                    vis_leave.remove_css_class("typer-drop-hover");
+                });
+                let vis_drop = visual.clone();
+                let dest_dir = entry.path.clone();
+                let drop_cb = self.callbacks.on_drop_files.clone();
+                folder_drop.connect_drop(move |target, value, _, _| {
+                    vis_drop.remove_css_class("typer-drop-hover");
+                    let paths = extract_dropped_paths(value);
+                    if paths.is_empty() {
+                        return false;
+                    }
+                    let is_copy = target
+                        .current_drop()
+                        .map(|d| !d.actions().contains(gdk4::DragAction::MOVE))
+                        .unwrap_or(false);
+                    let filtered: Vec<PathBuf> = paths
+                        .into_iter()
+                        .filter(|src| {
+                            src != &dest_dir && (is_copy || !dest_dir.starts_with(src))
+                        })
+                        .collect();
+                    if filtered.is_empty() {
+                        return false;
+                    }
+                    drop_cb(filtered, dest_dir.clone(), is_copy);
+                    true
+                });
+                widget.add_controller(folder_drop);
+            }
+        }
     }
 }
 
@@ -1025,6 +1143,16 @@ fn map_point_to_root(
         .unwrap_or((x, y))
 }
 
+fn extract_dropped_paths(value: &glib::Value) -> Vec<PathBuf> {
+    if let Ok(list) = value.get::<gdk4::FileList>() {
+        return list.files().into_iter().filter_map(|f| f.path()).collect();
+    }
+    if let Ok(file) = value.get::<gio::File>() {
+        return file.path().into_iter().collect();
+    }
+    Vec::new()
+}
+
 fn new_rect_popover(
     parent: &GtkBox,
     active_slot: &Rc<RefCell<Option<Popover>>>,
@@ -1042,8 +1170,15 @@ fn new_rect_popover(
     pop.set_parent(parent);
     pop.set_has_arrow(false);
     pop.set_autohide(true);
+    pop.set_position(gtk4::PositionType::Bottom);
+    pop.set_halign(Align::Start);
     pop.add_css_class("typer-context-menu");
-    pop.set_pointing_to(Some(&gdk4::Rectangle::new(x.round() as i32, y.round() as i32, 1, 1)));
+    pop.set_pointing_to(Some(&gdk4::Rectangle::new(
+        (x.round() as i32) + 2,
+        (y.round() as i32) + 2,
+        1,
+        1,
+    )));
     let slot_cl = active_slot.clone();
     pop.connect_closed(move |p| {
         let is_current = slot_cl.borrow().as_ref() == Some(p);
@@ -1057,7 +1192,7 @@ fn new_rect_popover(
     *active_slot.borrow_mut() = Some(pop.clone());
 
     let menu = GtkBox::new(Orientation::Vertical, 1);
-    menu.set_width_request(210);
+    menu.set_width_request(220);
     (pop, menu)
 }
 
@@ -1066,6 +1201,7 @@ fn append_menu_row(pop: &Popover, menu: &GtkBox, label: &str, accel: Option<&str
     let lbl = Label::new(Some(label));
     lbl.set_halign(Align::Start);
     lbl.set_hexpand(true);
+    lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
     row.append(&lbl);
 
     if let Some(a) = accel {
@@ -1118,12 +1254,35 @@ fn show_item_context_popover(
         let is_dir = entry.is_dir;
         let nav = cb.on_navigate.clone();
         let open = cb.on_open_file.clone();
+        let open_label = if entry.is_desktop_file() {
+            "Launch Application"
+        } else if entry.is_image() {
+            "Open Image"
+        } else {
+            "Open"
+        };
+        let is_desktop = entry.is_desktop_file();
+        let er_open = cb.on_error.clone();
         append_menu_row(
             &pop,
             &menu,
-            "Open",
+            open_label,
             Some("Enter"),
-            Box::new(move || if is_dir { nav(op.clone()) } else { open(op.clone()) }),
+            Box::new(move || {
+                if is_dir {
+                    nav(op.clone());
+                } else if is_desktop {
+                    if let Err(e) = std::process::Command::new("gio")
+                        .arg("launch")
+                        .arg(&op)
+                        .spawn()
+                    {
+                        er_open("Launch Failed".into(), e.to_string());
+                    }
+                } else {
+                    open(op.clone());
+                }
+            }),
         );
 
         if entry.is_dir {
@@ -1136,6 +1295,141 @@ fn show_item_context_popover(
                 None,
                 Box::new(move || nt_cb(ntp.clone())),
             );
+
+            let tp = entry.path.clone();
+            let term_cb = cb.on_open_terminal.clone();
+            append_menu_row(
+                &pop,
+                &menu,
+                "Open in Terminal",
+                Some("F4"),
+                Box::new(move || term_cb(tp.clone())),
+            );
+        } else {
+            // File-type-specific actions
+            if entry.is_archive() {
+                menu.append(&Separator::new(Orientation::Horizontal));
+                for (lbl, sub) in [("Extract Here", false), ("Extract to Subfolder", true)] {
+                    let ap = entry.path.clone();
+                    let dir = current_dir.to_path_buf();
+                    let nav_ext = cb.on_navigate.clone();
+                    let st_ext = cb.on_status.clone();
+                    let er_ext = cb.on_error.clone();
+                    append_menu_row(
+                        &pop,
+                        &menu,
+                        lbl,
+                        None,
+                        Box::new(move || match vfs::extract_archive(&ap, sub) {
+                            Ok(_) => {
+                                nav_ext(dir.clone());
+                                st_ext(format!("Extracted {}", ap.file_name().unwrap_or_default().to_string_lossy()));
+                            }
+                            Err(e) => er_ext("Extract Failed".into(), e.to_string()),
+                        }),
+                    );
+                }
+            }
+
+            if entry.is_executable() || entry.is_script() {
+                menu.append(&Separator::new(Orientation::Horizontal));
+                if entry.is_executable() {
+                    let rp = entry.path.clone();
+                    let dir = current_dir.to_path_buf();
+                    let er_run = cb.on_error.clone();
+                    let st_run = cb.on_status.clone();
+                    append_menu_row(
+                        &pop,
+                        &menu,
+                        "Execute Program",
+                        None,
+                        Box::new(move || {
+                            match std::process::Command::new(&rp).current_dir(&dir).spawn() {
+                                Ok(_) => st_run(format!(
+                                    "Running {}",
+                                    rp.file_name().unwrap_or_default().to_string_lossy()
+                                )),
+                                Err(e) => er_run("Execute Failed".into(), e.to_string()),
+                            }
+                        }),
+                    );
+                }
+
+                let mp = entry.path.clone();
+                let was_exec = entry.is_executable();
+                let cur_mode = entry.mode;
+                let dir = current_dir.to_path_buf();
+                let nav_m = cb.on_navigate.clone();
+                let st_m = cb.on_status.clone();
+                let er_m = cb.on_error.clone();
+                append_menu_row(
+                    &pop,
+                    &menu,
+                    if was_exec {
+                        "Remove Executable (+x)"
+                    } else {
+                        "Make Executable (+x)"
+                    },
+                    None,
+                    Box::new(move || {
+                        let next_mode = if was_exec {
+                            cur_mode & !0o111
+                        } else {
+                            cur_mode | 0o755
+                        };
+                        match vfs::set_mode(&mp, next_mode) {
+                            Ok(()) => {
+                                nav_m(dir.clone());
+                                st_m("Updated permissions".into());
+                            }
+                            Err(e) => er_m("Permission Error".into(), e.to_string()),
+                        }
+                    }),
+                );
+            }
+
+            if entry.is_desktop_file() {
+                let op_txt = entry.path.clone();
+                let open_txt = cb.on_open_file.clone();
+                append_menu_row(
+                    &pop,
+                    &menu,
+                    "Open in Text Editor",
+                    None,
+                    Box::new(move || open_txt(op_txt.clone())),
+                );
+            }
+
+            let mime = entry.mime_essence();
+            let apps = gio::AppInfo::recommended_for_type(&mime);
+            if !apps.is_empty() {
+                menu.append(&Separator::new(Orientation::Horizontal));
+                let hdr = Label::new(Some("Open With"));
+                hdr.add_css_class("typer-muted");
+                hdr.set_halign(Align::Start);
+                hdr.set_margin_start(10);
+                hdr.set_margin_top(2);
+                hdr.set_margin_bottom(2);
+                menu.append(&hdr);
+
+                for app in apps.into_iter().take(4) {
+                    let fp = entry.path.clone();
+                    let er_app = cb.on_error.clone();
+                    let app_name = app.name().to_string();
+                    append_menu_row(
+                        &pop,
+                        &menu,
+                        &app_name,
+                        None,
+                        Box::new(move || {
+                            let file = gio::File::for_path(&fp);
+                            if let Err(e) = app.launch(&[file], gio::AppLaunchContext::NONE) {
+                                er_app(format!("Open With {} Failed", app_name), e.to_string());
+                            }
+                        }),
+                    );
+                }
+            }
         }
 
         menu.append(&Separator::new(Orientation::Horizontal));
@@ -1170,7 +1464,46 @@ fn show_item_context_popover(
             Box::new(move || pcb(pp.clone())),
         );
 
+        if let Some(disp) = gdk4::Display::default() {
+            let p_str = entry.path.to_string_lossy().to_string();
+            let st_cp = cb.on_status.clone();
+            append_menu_row(
+                &pop,
+                &menu,
+                "Copy Path",
+                None,
+                Box::new(move || {
+                    disp.clipboard().set_text(&p_str);
+                    st_cp("Copied path to clipboard".into());
+                }),
+            );
+        }
+
         menu.append(&Separator::new(Orientation::Horizontal));
+
+        if !entry.is_archive() {
+            let cz_p = entry.path.clone();
+            let dir_cz = current_dir.to_path_buf();
+            let nav_cz = cb.on_navigate.clone();
+            let st_cz = cb.on_status.clone();
+            let er_cz = cb.on_error.clone();
+            append_menu_row(
+                &pop,
+                &menu,
+                "Compress to .tar.gz",
+                None,
+                Box::new(move || match vfs::compress_entry(&cz_p, false) {
+                    Ok(out) => {
+                        nav_cz(dir_cz.clone());
+                        st_cz(format!(
+                            "Created {}",
+                            out.file_name().unwrap_or_default().to_string_lossy()
+                        ));
+                    }
+                    Err(e) => er_cz("Compress Failed".into(), e.to_string()),
+                }),
+            );
+        }
 
         let rnp = entry.path.clone();
         let rncb = cb.on_rename.clone();
@@ -1307,10 +1640,25 @@ fn show_bg_context_popover(
         append_menu_row(
             &pop,
             &menu,
-            "Open Terminal Here",
+            "Open in Terminal",
             Some("F4"),
             Box::new(move || term_cb(term_dir.clone())),
         );
+
+        if let Some(disp) = gdk4::Display::default() {
+            let dir_str = current_dir.to_string_lossy().to_string();
+            let st_cp = cb.on_status.clone();
+            append_menu_row(
+                &pop,
+                &menu,
+                "Copy Current Path",
+                None,
+                Box::new(move || {
+                    disp.clipboard().set_text(&dir_str);
+                    st_cp("Copied path to clipboard".into());
+                }),
+            );
+        }
 
         menu.append(&Separator::new(Orientation::Horizontal));
     } else {

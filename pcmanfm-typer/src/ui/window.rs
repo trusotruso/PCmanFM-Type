@@ -6,9 +6,8 @@ use gio::prelude::*;
 use gio::{Menu, SimpleAction};
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider,
-    EventControllerKey, Label, Orientation, Paned, PopoverMenuBar, Separator, Stack,
-    ToggleButton,
+    Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, EventControllerKey,
+    GestureClick, Label, Orientation, Paned, PopoverMenuBar, Separator, Stack, ToggleButton,
 };
 
 use crate::app_config::{self, FmAppConfig, GtkConfig, ViewMode};
@@ -130,8 +129,8 @@ pub fn build_main_window(app: &Application) {
     status_bar.add_css_class("typer-statusbar");
     status_bar.set_margin_start(10);
     status_bar.set_margin_end(10);
-    status_bar.set_margin_top(3);
-    status_bar.set_margin_bottom(3);
+    status_bar.set_margin_top(4);
+    status_bar.set_margin_bottom(4);
     let status_lbl = Label::new(Some("Ready"));
     status_lbl.set_halign(Align::Start);
     status_lbl.set_hexpand(true);
@@ -164,13 +163,13 @@ pub fn build_main_window(app: &Application) {
     };
     let toolbar_breadcrumb = Rc::new(BreadcrumbBar::new(toolbar_nav_fn.clone()));
 
-    // 2. Classic Compact PCManFM Toolbar with unified Path Bar
-    let toolbar = GtkBox::new(Orientation::Horizontal, 3);
+    // 2. Classic PCManFM Toolbar with unified Path Bar
+    let toolbar = GtkBox::new(Orientation::Horizontal, 4);
     toolbar.add_css_class("typer-chrome");
-    toolbar.set_margin_start(4);
-    toolbar.set_margin_end(4);
-    toolbar.set_margin_top(2);
-    toolbar.set_margin_bottom(2);
+    toolbar.set_margin_start(6);
+    toolbar.set_margin_end(6);
+    toolbar.set_margin_top(3);
+    toolbar.set_margin_bottom(3);
 
     let new_tab_btn = Button::from_icon_name("tab-new-symbolic");
     new_tab_btn.add_css_class("flat");
@@ -415,6 +414,53 @@ pub fn build_main_window(app: &Application) {
         })
     };
 
+    let do_drop_files: Rc<dyn Fn(Vec<PathBuf>, PathBuf, bool)> = {
+        let hist = history.clone();
+        let rb = refresh_active.clone();
+        let st = set_status.clone();
+        let er = show_error.clone();
+        Rc::new(move |sources, dest_dir, is_copy| {
+            let mut moved_or_copied = 0usize;
+            let mut first_err: Option<String> = None;
+            for src in sources {
+                let res = if is_copy {
+                    vfs::copy_recursive(&src, &dest_dir)
+                } else {
+                    vfs::move_path(&src, &dest_dir)
+                };
+                match res {
+                    Ok(to) => {
+                        moved_or_copied += 1;
+                        if is_copy {
+                            hist.borrow_mut().push(UndoAction::Created { path: to });
+                        } else {
+                            hist.borrow_mut().push(UndoAction::Moved { from: src, to });
+                        }
+                    }
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e.to_string());
+                        }
+                    }
+                }
+            }
+            if moved_or_copied > 0 {
+                rb();
+                st(format!(
+                    "{} {} item(s)",
+                    if is_copy { "Copied" } else { "Moved" },
+                    moved_or_copied
+                ));
+            }
+            if let Some(msg) = first_err {
+                er(
+                    if is_copy { "Copy Failed" } else { "Move Failed" }.into(),
+                    msg,
+                );
+            }
+        })
+    };
+
     let create_tab_at: Rc<dyn Fn(PathBuf)> = {
         let tabs_ref = tabs.clone();
         let idx_ref = active_tab_idx.clone();
@@ -428,6 +474,7 @@ pub fn build_main_window(app: &Application) {
         let status_ref = set_status.clone();
         let err_ref = show_error.clone();
         let rb_ref = refresh_active.clone();
+        let drop_ref = do_drop_files.clone();
         let rb_tabs_slot = rebuild_tabs_slot.clone();
         let sync_ref = sync_window_summary.clone();
         let ct_slot = create_tab_slot.clone();
@@ -503,6 +550,7 @@ pub fn build_main_window(app: &Application) {
                 let rb_pa = rb_ref.clone();
                 let status_pa = status_ref.clone();
                 let err_pa = err_ref.clone();
+                let drop_cb = drop_ref.clone();
                 let win_pr = win_ref.clone();
                 let rb_pr = rb_ref.clone();
                 let win_nf = win_ref.clone();
@@ -681,6 +729,7 @@ pub fn build_main_window(app: &Application) {
                             Err(e) => err_pa("Paste Failed".into(), e.to_string()),
                         }
                     }),
+                    on_drop_files: drop_cb,
                     on_properties: Rc::new(move |path| {
                         if let Ok(entry) = vfs::FileEntry::from_path(&path) {
                             let r = rb_pr.clone();
@@ -901,6 +950,7 @@ pub fn build_main_window(app: &Application) {
                 sync();
             })
         },
+        on_drop_files: do_drop_files.clone(),
         on_status: set_status.clone(),
         on_error: show_error.clone(),
     };
@@ -1681,6 +1731,31 @@ pub fn build_main_window(app: &Application) {
         });
     }
     window.add_controller(global_keys);
+
+    // Mouse 4 (Back, button 8) and Mouse 5 (Forward, button 9) navigation
+    let mouse_nav = GestureClick::new();
+    mouse_nav.set_button(0);
+    mouse_nav.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    {
+        let ap = active_pane_fn.clone();
+        let sync = sync_window_summary.clone();
+        mouse_nav.connect_pressed(move |gesture, _, _, _| {
+            match gesture.current_button() {
+                8 => {
+                    gesture.set_state(gtk4::EventSequenceState::Claimed);
+                    ap().go_back();
+                    sync();
+                }
+                9 => {
+                    gesture.set_state(gtk4::EventSequenceState::Claimed);
+                    ap().go_forward();
+                    sync();
+                }
+                _ => {}
+            }
+        });
+    }
+    window.add_controller(mouse_nav);
 
     {
         let cfg = app_cfg.clone();

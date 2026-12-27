@@ -380,49 +380,54 @@ window.typer-window {{
         r#"
 {bg_rules}
 
-/* Compact PCManFM chrome & sidebar density */
+/* Balanced PCManFM chrome & sidebar density */
 menubar.typer-menubar {{
-    min-height: 22px;
+    min-height: 25px;
 }}
 
 menubar.typer-menubar > item {{
-    padding: 1px 6px;
-    min-height: 20px;
+    padding: 2px 7px;
+    min-height: 22px;
 }}
 
 .typer-chrome {{
-    min-height: 26px;
+    min-height: 30px;
 }}
 
 .typer-chrome button,
 .typer-chrome button.image-button,
 .typer-chrome .linked > button {{
-    min-height: 20px;
-    min-width: 20px;
-    padding: 1px 4px;
+    min-height: 24px;
+    min-width: 24px;
+    padding: 2px 6px;
 }}
 
 .typer-sidebar dropdown > button {{
-    min-height: 22px;
-    padding: 1px 6px;
+    min-height: 24px;
+    padding: 2px 7px;
 }}
 
 .typer-sidebar button.flat {{
-    min-height: 18px;
-    padding: 1px 5px;
+    min-height: 23px;
+    padding: 2px 6px;
 }}
 
-/* Crisp rectangular right-click menu matching window opacity */
+/* Crisp rectangular right-click menu: zero shadow/margin so compositor blur never leaks outside */
 popover.typer-context-menu,
 popover.typer-context-menu.background {{
     background-color: transparent;
     background-image: none;
     border-radius: 0px;
+    margin: 0px;
+    padding: 0px;
+    box-shadow: none;
 }}
 
 popover.typer-context-menu > arrow {{
     background: none;
     border: none;
+    margin: 0px;
+    padding: 0px;
 }}
 
 popover.typer-context-menu > contents,
@@ -431,13 +436,14 @@ popover.typer-context-menu.background > contents {{
     background-image: none;
     border: 1px solid @borders;
     border-radius: 0px;
-    padding: 2px;
-    box-shadow: 0 3px 12px rgba(0, 0, 0, 0.36);
+    margin: 0px;
+    padding: 3px;
+    box-shadow: none;
 }}
 
 popover.typer-context-menu button,
 popover.typer-context-menu button.flat {{
-    min-height: 22px;
+    min-height: 24px;
     padding: 2px 10px;
     border-radius: 0px;
 }}
@@ -497,20 +503,20 @@ popover.typer-context-menu button.flat:hover {{
 }}
 
 .typer-icon-cell {{
-    padding: 3px 2px;
+    padding: 5px 4px;
     border-radius: 2px;
 }}
 
 .typer-window flowboxchild {{
-    padding: 1px;
+    padding: 2px;
     margin: 0px;
     border-radius: 2px;
 }}
 
 .typer-window list.typer-list > row {{
-    padding: 0px 2px;
+    padding: 1px 4px;
     margin: 0px;
-    min-height: 20px;
+    min-height: 24px;
 }}
 
 .typer-row:hover,
@@ -524,6 +530,11 @@ popover.typer-context-menu button.flat:hover {{
 .typer-window flowboxchild:selected,
 .typer-window list.typer-list > row:selected {{
     background-color: alpha({accent}, 0.24);
+}}
+
+.typer-drop-hover {{
+    background-color: alpha({accent}, 0.30);
+    outline: 1px solid {accent};
 }}
 
 .typer-jump-badge {{
