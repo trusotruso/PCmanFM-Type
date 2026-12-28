@@ -419,7 +419,7 @@ impl FilePane {
                         }
                     }
                     SelectionContainer::None => {}
-                }
+                };
             });
         }
         {
@@ -1145,7 +1145,7 @@ impl FilePane {
             blbl.set_hexpand(true);
             let show_all_btn = Button::with_label(&format!("Show All {}", total_count));
             show_all_btn.add_css_class("flat");
-            let pw = self.self_weak.clone();
+            let pw = self.self_weak.borrow().clone();
             let p_cap = path.clone();
             show_all_btn.connect_clicked(move |_| {
                 if let Some(p) = pw.upgrade() {
@@ -2234,6 +2234,7 @@ fn show_item_context_popover(
                     let nav_ext = cb.on_navigate.clone();
                     let st_ext = cb.on_status.clone();
                     let er_ext = cb.on_error.clone();
+                    let arch_ext = cb.on_archive_created.clone();
                     append_menu_row(
                         &pop,
                         &menu,
@@ -2251,7 +2252,7 @@ fn show_item_context_popover(
                             let dir_done = dir.clone();
                             let st_done = st_ext.clone();
                             let er_done = er_ext.clone();
-                            let arch_done = cb.on_archive_created.clone();
+                            let arch_done = arch_ext.clone();
                             kdeconnect::run_async(
                                 move || vfs::extract_archive(&ap_work, sub),
                                 move |res| match res {

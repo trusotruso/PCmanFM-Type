@@ -18,7 +18,6 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gio::prelude::*;
-use gtk4::prelude::*;
 use gtk4::Application;
 
 const APP_ID: &str = "io.github.pcmanfm.TypeR";
@@ -106,7 +105,7 @@ fn main() -> glib::ExitCode {
             if quit_mode {
                 hold.borrow_mut().take();
                 app.quit();
-                return glib::ExitCode::SUCCESS;
+                return glib::ExitCode::SUCCESS.into();
             }
 
             let shared = ensure_shared_state(&slot);
@@ -114,11 +113,11 @@ fn main() -> glib::ExitCode {
                 if hold.borrow().is_none() {
                     *hold.borrow_mut() = Some(app.hold());
                 }
-                return glib::ExitCode::SUCCESS;
+                return glib::ExitCode::SUCCESS.into();
             }
 
             ui::window::build_main_window_with_state(app, &shared, paths);
-            glib::ExitCode::SUCCESS
+            glib::ExitCode::SUCCESS.into()
         });
     }
 

@@ -689,7 +689,7 @@ pub fn build_main_window_with_state(
         let st = set_status.clone();
         let er = show_error.clone();
         Rc::new(move |sources, dest_dir, is_copy| {
-            let use_si = cfg_drop.borrow().si_unit;
+            let use_si = cfg_drop.borrow().use_si_units;
             let hist_d = hist.clone();
             let rb_d = rb.clone();
             let st_d = st.clone();
@@ -1258,7 +1258,7 @@ pub fn build_main_window_with_state(
                         });
                     }),
                     on_paste: Rc::new(move |dest_dir| {
-                        let use_si = cfg_pa.borrow().si_unit;
+                        let use_si = cfg_pa.borrow().use_si_units;
                         let maybe = clip_pa.borrow().as_ref().map(|c| (c.cut, c.paths.clone()));
                         if let Some((is_cut, srcs)) = maybe {
                             let clip_done = clip_pa.clone();
@@ -2033,7 +2033,7 @@ pub fn build_main_window_with_state(
             };
             let (use_si, date_fmt) = {
                 let c = cfg.borrow();
-                (c.si_unit, c.date_format)
+                (c.use_si_units, c.date_format)
             };
             let er_open = er.clone();
             let ap_rev = ap.clone();
