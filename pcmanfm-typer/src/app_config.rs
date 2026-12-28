@@ -128,11 +128,96 @@ impl ViewMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum ThemeMode {
     System,
     Light,
     Dark,
+}
+
+impl ThemeMode {
+    pub fn as_conf_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub fn from_conf_str(raw: &str) -> Self {
+        match raw.trim().to_lowercase().as_str() {
+            "light" => Self::Light,
+            "dark" => Self::Dark,
+            _ => Self::System,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DateFormat {
+    Iso,
+    Relative,
+}
+
+impl DateFormat {
+    pub fn as_conf_str(self) -> &'static str {
+        match self {
+            Self::Iso => "iso",
+            Self::Relative => "relative",
+        }
+    }
+
+    pub fn from_conf_str(raw: &str) -> Self {
+        match raw.trim().to_lowercase().as_str() {
+            "relative" => Self::Relative,
+            _ => Self::Iso,
+        }
+    }
+}
+
+/// Snapshot of live display/behavior settings passed to panes and panels.
+#[derive(Debug, Clone, Copy)]
+pub struct PanePrefs {
+    pub single_click_open: bool,
+    pub remember_view_props: bool,
+    pub expandable_folders: bool,
+    pub natural_sort: bool,
+    pub case_sensitive_sort: bool,
+    pub icon_size_px: u32,
+    pub compact_icon_size_px: u32,
+    pub show_icon_thumbnails: bool,
+    pub show_col_size: bool,
+    pub show_col_type: bool,
+    pub show_col_modified: bool,
+    pub show_col_permissions: bool,
+    pub date_format: DateFormat,
+    pub use_si_units: bool,
+    pub show_home_recent_dirs: bool,
+    pub show_home_recent_files: bool,
+    pub max_recent_files: u32,
+}
+
+impl From<&FmAppConfig> for PanePrefs {
+    fn from(c: &FmAppConfig) -> Self {
+        Self {
+            single_click_open: c.single_click_open,
+            remember_view_props: c.remember_view_props,
+            expandable_folders: c.expandable_folders,
+            natural_sort: c.natural_sort,
+            case_sensitive_sort: c.case_sensitive_sort,
+            icon_size_px: c.icon_size_px,
+            compact_icon_size_px: c.compact_icon_size_px,
+            show_icon_thumbnails: c.show_icon_thumbnails,
+            show_col_size: c.show_col_size,
+            show_col_type: c.show_col_type,
+            show_col_modified: c.show_col_modified,
+            show_col_permissions: c.show_col_permissions,
+            date_format: c.date_format,
+            use_si_units: c.use_si_units,
+            show_home_recent_dirs: c.show_home_recent_dirs,
+            show_home_recent_files: c.show_home_recent_files,
+            max_recent_files: c.max_recent_files,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -303,10 +388,47 @@ pub struct FmAppConfig {
     // [desktop]
     pub desktop_section: FmDesktopConfig,
 
-    // TypeR extensions (persisted under [ui] / [typer])
+    // TypeR / Dolphin extensions (persisted under [ui] / [typer])
     pub show_info_panel: bool,
     pub bg_alpha: f64,
     pub theme_mode: ThemeMode,
+
+    // Behavior (Dolphin)
+    pub single_click_open: bool,
+    pub remember_view_props: bool,
+    pub expandable_folders: bool,
+    pub start_on_home: bool,
+    pub natural_sort: bool,
+    pub case_sensitive_sort: bool,
+
+    // Display & Columns (Dolphin)
+    pub icon_size_px: u32,
+    pub compact_icon_size_px: u32,
+    pub show_icon_thumbnails: bool,
+    pub show_col_size: bool,
+    pub show_col_type: bool,
+    pub show_col_modified: bool,
+    pub show_col_permissions: bool,
+    pub date_format: DateFormat,
+    pub use_si_units: bool,
+    pub show_full_path_in_title: bool,
+    pub preview_images_in_info: bool,
+    pub preview_text_in_info: bool,
+
+    // Layout, Panels & Home (Dolphin)
+    pub sidebar_compact_default: bool,
+    pub sidebar_auto_collapse_width: i32,
+    pub info_auto_hide_width: i32,
+    pub terminal_height_px: i32,
+    pub show_trash_count_in_sidebar: bool,
+    pub show_home_recent_dirs: bool,
+    pub show_home_recent_files: bool,
+    pub max_recent_files: u32,
+
+    // Confirmations (Dolphin)
+    pub confirm_trash: bool,
+    pub confirm_delete: bool,
+    pub confirm_close_multi_tabs: bool,
 }
 
 impl Default for FmAppConfig {
@@ -345,6 +467,35 @@ impl Default for FmAppConfig {
             show_info_panel: false,
             bg_alpha: 0.90,
             theme_mode: ThemeMode::System,
+            single_click_open: false,
+            remember_view_props: true,
+            expandable_folders: true,
+            start_on_home: true,
+            natural_sort: true,
+            case_sensitive_sort: false,
+            icon_size_px: 48,
+            compact_icon_size_px: 20,
+            show_icon_thumbnails: true,
+            show_col_size: true,
+            show_col_type: true,
+            show_col_modified: true,
+            show_col_permissions: false,
+            date_format: DateFormat::Iso,
+            use_si_units: false,
+            show_full_path_in_title: false,
+            preview_images_in_info: true,
+            preview_text_in_info: true,
+            sidebar_compact_default: false,
+            sidebar_auto_collapse_width: 860,
+            info_auto_hide_width: 700,
+            terminal_height_px: 185,
+            show_trash_count_in_sidebar: true,
+            show_home_recent_dirs: true,
+            show_home_recent_files: true,
+            max_recent_files: 14,
+            confirm_trash: false,
+            confirm_delete: true,
+            confirm_close_multi_tabs: false,
         }
     }
 }
@@ -489,6 +640,117 @@ impl FmAppConfig {
             if let Some(v) = sec.get("bg_alpha").and_then(|s| s.parse::<f64>().ok()) {
                 cfg.bg_alpha = v.clamp(0.25, 1.0);
             }
+            if let Some(v) = sec.get("theme_mode") {
+                cfg.theme_mode = ThemeMode::from_conf_str(v);
+            }
+        }
+
+        if let Some(sec) = sections.get("typer") {
+            if let Some(v) = sec.get("theme_mode") {
+                cfg.theme_mode = ThemeMode::from_conf_str(v);
+            }
+            if let Some(v) = sec.get("single_click_open") {
+                cfg.single_click_open = parse_bool(v);
+            }
+            if let Some(v) = sec.get("remember_view_props") {
+                cfg.remember_view_props = parse_bool(v);
+            }
+            if let Some(v) = sec.get("expandable_folders") {
+                cfg.expandable_folders = parse_bool(v);
+            }
+            if let Some(v) = sec.get("start_on_home") {
+                cfg.start_on_home = parse_bool(v);
+            }
+            if let Some(v) = sec.get("natural_sort") {
+                cfg.natural_sort = parse_bool(v);
+            }
+            if let Some(v) = sec.get("case_sensitive_sort") {
+                cfg.case_sensitive_sort = parse_bool(v);
+            }
+            if let Some(v) = sec.get("icon_size_px").and_then(|s| s.parse::<u32>().ok()) {
+                cfg.icon_size_px = v.clamp(24, 96);
+            }
+            if let Some(v) = sec
+                .get("compact_icon_size_px")
+                .and_then(|s| s.parse::<u32>().ok())
+            {
+                cfg.compact_icon_size_px = v.clamp(16, 48);
+            }
+            if let Some(v) = sec.get("show_icon_thumbnails") {
+                cfg.show_icon_thumbnails = parse_bool(v);
+            }
+            if let Some(v) = sec.get("show_col_size") {
+                cfg.show_col_size = parse_bool(v);
+            }
+            if let Some(v) = sec.get("show_col_type") {
+                cfg.show_col_type = parse_bool(v);
+            }
+            if let Some(v) = sec.get("show_col_modified") {
+                cfg.show_col_modified = parse_bool(v);
+            }
+            if let Some(v) = sec.get("show_col_permissions") {
+                cfg.show_col_permissions = parse_bool(v);
+            }
+            if let Some(v) = sec.get("date_format") {
+                cfg.date_format = DateFormat::from_conf_str(v);
+            }
+            if let Some(v) = sec.get("use_si_units") {
+                cfg.use_si_units = parse_bool(v);
+            }
+            if let Some(v) = sec.get("show_full_path_in_title") {
+                cfg.show_full_path_in_title = parse_bool(v);
+            }
+            if let Some(v) = sec.get("preview_images_in_info") {
+                cfg.preview_images_in_info = parse_bool(v);
+            }
+            if let Some(v) = sec.get("preview_text_in_info") {
+                cfg.preview_text_in_info = parse_bool(v);
+            }
+            if let Some(v) = sec.get("sidebar_compact_default") {
+                cfg.sidebar_compact_default = parse_bool(v);
+            }
+            if let Some(v) = sec
+                .get("sidebar_auto_collapse_width")
+                .and_then(|s| s.parse::<i32>().ok())
+            {
+                cfg.sidebar_auto_collapse_width = if v <= 0 { 0 } else { v.clamp(600, 1400) };
+            }
+            if let Some(v) = sec
+                .get("info_auto_hide_width")
+                .and_then(|s| s.parse::<i32>().ok())
+            {
+                cfg.info_auto_hide_width = if v <= 0 { 0 } else { v.clamp(500, 1300) };
+            }
+            if let Some(v) = sec
+                .get("terminal_height_px")
+                .and_then(|s| s.parse::<i32>().ok())
+            {
+                cfg.terminal_height_px = v.clamp(120, 450);
+            }
+            if let Some(v) = sec.get("show_trash_count_in_sidebar") {
+                cfg.show_trash_count_in_sidebar = parse_bool(v);
+            }
+            if let Some(v) = sec.get("show_home_recent_dirs") {
+                cfg.show_home_recent_dirs = parse_bool(v);
+            }
+            if let Some(v) = sec.get("show_home_recent_files") {
+                cfg.show_home_recent_files = parse_bool(v);
+            }
+            if let Some(v) = sec
+                .get("max_recent_files")
+                .and_then(|s| s.parse::<u32>().ok())
+            {
+                cfg.max_recent_files = v.clamp(5, 30);
+            }
+            if let Some(v) = sec.get("confirm_trash") {
+                cfg.confirm_trash = parse_bool(v);
+            }
+            if let Some(v) = sec.get("confirm_delete") {
+                cfg.confirm_delete = parse_bool(v);
+            }
+            if let Some(v) = sec.get("confirm_close_multi_tabs") {
+                cfg.confirm_close_multi_tabs = parse_bool(v);
+            }
         }
 
         if let Some(sec) = sections.get("desktop") {
@@ -590,12 +852,11 @@ impl FmAppConfig {
         ));
         buf.push_str(&format!("view_mode={}\n", self.view_mode.as_conf_str()));
         buf.push_str(&format!("show_hidden={}\n", b_to_i(self.show_hidden)));
-        buf.push_str(&format!(
-            "sort={};{};{}\n",
-            self.sort_by,
-            self.sort_type,
-            if self.dirs_first { "" } else { "nofoldersfirst;" }
-        ));
+        let mut sort_tokens = vec![self.sort_by.as_str(), self.sort_type.as_str()];
+        if !self.dirs_first {
+            sort_tokens.push("nofoldersfirst");
+        }
+        buf.push_str(&format!("sort={};\n", sort_tokens.join(";")));
         if !self.columns.is_empty() {
             buf.push_str(&format!("columns={};\n", self.columns.join(";")));
         }
@@ -604,6 +865,38 @@ impl FmAppConfig {
         buf.push_str(&format!("pathbar_mode_buttons={}\n", b_to_i(self.pathbar_mode_buttons)));
         buf.push_str(&format!("show_info_panel={}\n", b_to_i(self.show_info_panel)));
         buf.push_str(&format!("bg_alpha={:.2}\n", self.bg_alpha));
+
+        buf.push_str("\n[typer]\n");
+        buf.push_str(&format!("theme_mode={}\n", self.theme_mode.as_conf_str()));
+        buf.push_str(&format!("single_click_open={}\n", b_to_i(self.single_click_open)));
+        buf.push_str(&format!("remember_view_props={}\n", b_to_i(self.remember_view_props)));
+        buf.push_str(&format!("expandable_folders={}\n", b_to_i(self.expandable_folders)));
+        buf.push_str(&format!("start_on_home={}\n", b_to_i(self.start_on_home)));
+        buf.push_str(&format!("natural_sort={}\n", b_to_i(self.natural_sort)));
+        buf.push_str(&format!("case_sensitive_sort={}\n", b_to_i(self.case_sensitive_sort)));
+        buf.push_str(&format!("icon_size_px={}\n", self.icon_size_px));
+        buf.push_str(&format!("compact_icon_size_px={}\n", self.compact_icon_size_px));
+        buf.push_str(&format!("show_icon_thumbnails={}\n", b_to_i(self.show_icon_thumbnails)));
+        buf.push_str(&format!("show_col_size={}\n", b_to_i(self.show_col_size)));
+        buf.push_str(&format!("show_col_type={}\n", b_to_i(self.show_col_type)));
+        buf.push_str(&format!("show_col_modified={}\n", b_to_i(self.show_col_modified)));
+        buf.push_str(&format!("show_col_permissions={}\n", b_to_i(self.show_col_permissions)));
+        buf.push_str(&format!("date_format={}\n", self.date_format.as_conf_str()));
+        buf.push_str(&format!("use_si_units={}\n", b_to_i(self.use_si_units)));
+        buf.push_str(&format!("show_full_path_in_title={}\n", b_to_i(self.show_full_path_in_title)));
+        buf.push_str(&format!("preview_images_in_info={}\n", b_to_i(self.preview_images_in_info)));
+        buf.push_str(&format!("preview_text_in_info={}\n", b_to_i(self.preview_text_in_info)));
+        buf.push_str(&format!("sidebar_compact_default={}\n", b_to_i(self.sidebar_compact_default)));
+        buf.push_str(&format!("sidebar_auto_collapse_width={}\n", self.sidebar_auto_collapse_width));
+        buf.push_str(&format!("info_auto_hide_width={}\n", self.info_auto_hide_width));
+        buf.push_str(&format!("terminal_height_px={}\n", self.terminal_height_px));
+        buf.push_str(&format!("show_trash_count_in_sidebar={}\n", b_to_i(self.show_trash_count_in_sidebar)));
+        buf.push_str(&format!("show_home_recent_dirs={}\n", b_to_i(self.show_home_recent_dirs)));
+        buf.push_str(&format!("show_home_recent_files={}\n", b_to_i(self.show_home_recent_files)));
+        buf.push_str(&format!("max_recent_files={}\n", self.max_recent_files));
+        buf.push_str(&format!("confirm_trash={}\n", b_to_i(self.confirm_trash)));
+        buf.push_str(&format!("confirm_delete={}\n", b_to_i(self.confirm_delete)));
+        buf.push_str(&format!("confirm_close_multi_tabs={}\n", b_to_i(self.confirm_close_multi_tabs)));
 
         let d = &self.desktop_section;
         buf.push_str("\n[desktop]\n");
@@ -635,6 +928,77 @@ impl FmAppConfig {
             sort_by: sec.get("sort_by").cloned(),
             sort_type: sec.get("sort_type").cloned(),
         })
+    }
+
+    /// Writes per-folder view/sort settings into `<dir>/.directory` `[File Manager]`,
+    /// preserving any unrelated existing sections or keys.
+    pub fn save_config_for_path(
+        dir: &Path,
+        view_mode: ViewMode,
+        show_hidden: bool,
+        sort_by: &str,
+        sort_type: &str,
+    ) -> Result<()> {
+        let dot_dir = dir.join(".directory");
+        let existing = fs::read_to_string(&dot_dir).unwrap_or_default();
+        let mut out_lines: Vec<String> = Vec::new();
+        let mut in_fm = false;
+        let mut wrote_fm = false;
+
+        let fm_entries = [
+            ("view_mode", view_mode.as_conf_str()),
+            ("show_hidden", if show_hidden { "1" } else { "0" }),
+            ("sort_by", sort_by),
+            ("sort_type", sort_type),
+        ];
+
+        for line in existing.lines() {
+            let t = line.trim();
+            if t.starts_with('[') && t.ends_with(']') {
+                if in_fm && !wrote_fm {
+                    for (k, v) in fm_entries {
+                        out_lines.push(format!("{}={}", k, v));
+                    }
+                    wrote_fm = true;
+                }
+                let sec_name = t[1..t.len() - 1].trim().to_lowercase();
+                if sec_name == "file manager" {
+                    in_fm = true;
+                    out_lines.push("[File Manager]".to_string());
+                    continue;
+                } else {
+                    in_fm = false;
+                }
+            } else if in_fm {
+                if let Some((k, _)) = t.split_once('=') {
+                    let key_low = k.trim().to_lowercase();
+                    if matches!(
+                        key_low.as_str(),
+                        "view_mode" | "show_hidden" | "sort_by" | "sort_type"
+                    ) {
+                        continue;
+                    }
+                }
+            }
+            out_lines.push(line.to_string());
+        }
+
+        if !wrote_fm {
+            if !in_fm {
+                if !out_lines.is_empty() && !out_lines.last().map(|s| s.is_empty()).unwrap_or(true)
+                {
+                    out_lines.push(String::new());
+                }
+                out_lines.push("[File Manager]".to_string());
+            }
+            for (k, v) in fm_entries {
+                out_lines.push(format!("{}={}", k, v));
+            }
+        }
+
+        let mut content = out_lines.join("\n");
+        content.push('\n');
+        fs::write(&dot_dir, content).map_err(|e| TypeRError::io(&dot_dir, e))
     }
 }
 
@@ -812,6 +1176,20 @@ impl GtkConfig {
         }
     }
 
+    pub fn save_to_file(&self) -> Result<()> {
+        let target = if let Some(src) = &self.source_path {
+            src.clone()
+        } else if let Some(cfg_dir) = dirs::config_dir() {
+            cfg_dir.join("gtk-4.0").join("settings.ini")
+        } else {
+            return Ok(());
+        };
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| TypeRError::io(parent, e))?;
+        }
+        fs::write(&target, &self.raw_ini).map_err(|e| TypeRError::io(&target, e))
+    }
+
     pub fn resolve_is_dark(&self, mode: ThemeMode, system_dark: bool) -> bool {
         match mode {
             ThemeMode::Dark => true,
@@ -897,59 +1275,63 @@ fn accent_for_theme(name: &str) -> &'static str {
     accent_for_theme_opt(name).unwrap_or("#3584e4")
 }
 
-pub fn query_system_prefers_dark() -> bool {
+/// Reads both `color-scheme` and `accent-color` from the XDG Desktop Portal over
+/// a single D-Bus connection so startup never pays double IPC latency.
+pub fn query_system_portal_appearance() -> (bool, Option<String>) {
+    let mut prefers_dark = std::env::var("GTK_THEME")
+        .map(|t| t.to_lowercase().contains("dark"))
+        .unwrap_or(false);
+    let mut accent_hex = None;
+
     if let Ok(conn) = zbus::blocking::Connection::session() {
-        let reply = conn.call_method(
+        if let Ok(msg) = conn.call_method(
             Some("org.freedesktop.portal.Desktop"),
             "/org/freedesktop/portal/desktop",
             Some("org.freedesktop.portal.Settings"),
             "ReadOne",
             &("org.freedesktop.appearance", "color-scheme"),
-        );
-        if let Ok(msg) = reply {
+        ) {
             if let Ok(variant) = msg.body().deserialize::<zbus::zvariant::OwnedValue>() {
                 if let Ok(val) = u32::try_from(variant) {
-                    return val == 1;
+                    prefers_dark = val == 1;
                 }
             }
         }
-    }
-    std::env::var("GTK_THEME")
-        .map(|t| t.to_lowercase().contains("dark"))
-        .unwrap_or(false)
-}
 
-pub fn query_system_accent_hex() -> Option<String> {
-    let conn = zbus::blocking::Connection::session().ok()?;
-    let msg = conn
-        .call_method(
+        if let Ok(msg) = conn.call_method(
             Some("org.freedesktop.portal.Desktop"),
             "/org/freedesktop/portal/desktop",
             Some("org.freedesktop.portal.Settings"),
             "ReadOne",
             &("org.freedesktop.appearance", "accent-color"),
-        )
-        .ok()?;
-    let variant = msg.body().deserialize::<zbus::zvariant::OwnedValue>().ok()?;
-    let val: &zbus::zvariant::Value<'_> = &variant;
-    if let zbus::zvariant::Value::Structure(s) = val {
-        let fields = s.fields();
-        if fields.len() == 3 {
-            let (
-                zbus::zvariant::Value::F64(r),
-                zbus::zvariant::Value::F64(g),
-                zbus::zvariant::Value::F64(b),
-            ) = (&fields[0], &fields[1], &fields[2])
-            else {
-                return None;
-            };
-            if (0.0..=1.0).contains(r) && (0.0..=1.0).contains(g) && (0.0..=1.0).contains(b) {
-                let ru = (r * 255.0).round() as u8;
-                let gu = (g * 255.0).round() as u8;
-                let bu = (b * 255.0).round() as u8;
-                return Some(format!("#{:02x}{:02x}{:02x}", ru, gu, bu));
+        ) {
+            if let Ok(variant) = msg.body().deserialize::<zbus::zvariant::OwnedValue>() {
+                let val: &zbus::zvariant::Value<'_> = &variant;
+                if let zbus::zvariant::Value::Structure(s) = val {
+                    let fields = s.fields();
+                    if fields.len() == 3 {
+                        if let (
+                            zbus::zvariant::Value::F64(r),
+                            zbus::zvariant::Value::F64(g),
+                            zbus::zvariant::Value::F64(b),
+                        ) = (&fields[0], &fields[1], &fields[2])
+                        {
+                            if (0.0..=1.0).contains(r)
+                                && (0.0..=1.0).contains(g)
+                                && (0.0..=1.0).contains(b)
+                            {
+                                let ru = (r * 255.0).round() as u8;
+                                let gu = (g * 255.0).round() as u8;
+                                let bu = (b * 255.0).round() as u8;
+                                accent_hex = Some(format!("#{:02x}{:02x}{:02x}", ru, gu, bu));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
-    None
+
+    (prefers_dark, accent_hex)
 }
+

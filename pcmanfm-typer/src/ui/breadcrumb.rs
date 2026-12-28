@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
@@ -9,6 +10,8 @@ pub struct BreadcrumbBar {
     stack: Stack,
     segments_box: GtkBox,
     entry: Entry,
+    edit_btn: Button,
+    force_entry: Rc<Cell<bool>>,
 }
 
 impl BreadcrumbBar {
@@ -44,6 +47,8 @@ impl BreadcrumbBar {
         edit_btn.add_css_class("flat");
         edit_btn.set_tooltip_text(Some("Edit Path (Ctrl+L)"));
 
+        let force_entry = Rc::new(Cell::new(false));
+
         let stack_for_btn = stack.clone();
         let entry_for_btn = entry.clone();
         edit_btn.connect_clicked(move |_| {
@@ -53,19 +58,25 @@ impl BreadcrumbBar {
         });
 
         let stack_for_act = stack.clone();
+        let force_for_act = force_entry.clone();
         let nav_cb = on_navigate.clone();
         entry.connect_activate(move |e| {
             let text = e.text().to_string();
             let expanded = expand_tilde(&text);
-            stack_for_act.set_visible_child_name("crumbs");
+            if !force_for_act.get() {
+                stack_for_act.set_visible_child_name("crumbs");
+            }
             nav_cb(expanded);
         });
 
         let key_ctrl = gtk4::EventControllerKey::new();
         let stack_for_esc = stack.clone();
+        let force_for_esc = force_entry.clone();
         key_ctrl.connect_key_pressed(move |_, key, _, _| {
             if key == gdk4::Key::Escape {
-                stack_for_esc.set_visible_child_name("crumbs");
+                if !force_for_esc.get() {
+                    stack_for_esc.set_visible_child_name("crumbs");
+                }
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
@@ -80,7 +91,35 @@ impl BreadcrumbBar {
             stack,
             segments_box,
             entry,
+            edit_btn,
+            force_entry,
         }
+    }
+
+    pub fn set_force_entry(&self, force: bool) {
+        self.force_entry.set(force);
+        self.edit_btn.set_visible(!force);
+        self.stack
+            .set_visible_child_name(if force { "edit" } else { "crumbs" });
+    }
+
+    pub fn set_home(&self, is_active: bool) {
+        if is_active {
+            self.root.add_css_class("typer-breadcrumb-active");
+        } else {
+            self.root.remove_css_class("typer-breadcrumb-active");
+        }
+        self.entry.set_text("");
+        while let Some(child) = self.segments_box.first_child() {
+            self.segments_box.remove(&child);
+        }
+        let icon = Image::from_icon_name("go-home-symbolic");
+        icon.set_margin_end(4);
+        self.segments_box.append(&icon);
+        let btn = Button::with_label("Home");
+        btn.add_css_class("flat");
+        btn.add_css_class("typer-crumb-current");
+        self.segments_box.append(&btn);
     }
 
     pub fn set_path(&self, path: &Path, is_active: bool, on_navigate: Rc<dyn Fn(PathBuf)>) {

@@ -11,6 +11,8 @@ use gtk4::{Entry, ScrolledWindow, TextView};
 
 #[cfg(not(feature = "vte-terminal"))]
 use crate::kdeconnect;
+#[cfg(feature = "vte-terminal")]
+use vte4::TerminalExt;
 
 /// Embedded terminal drawer synced to the active file pane's working directory.
 /// When compiled with `--features vte-terminal`, swaps in a full libvte PTY.
@@ -18,6 +20,8 @@ pub struct TerminalDrawer {
     pub root: GtkBox,
     cwd: Rc<RefCell<PathBuf>>,
     cwd_label: Label,
+    #[cfg(feature = "vte-terminal")]
+    vte: vte4::Terminal,
     #[cfg(not(feature = "vte-terminal"))]
     input: Entry,
 }
@@ -70,7 +74,12 @@ impl TerminalDrawer {
             );
             root.append(&term);
             let _ = on_dir_changed;
-            Self { root, cwd, cwd_label }
+            Self {
+                root,
+                cwd,
+                cwd_label,
+                vte: term,
+            }
         }
 
         #[cfg(not(feature = "vte-terminal"))]
@@ -187,6 +196,14 @@ impl TerminalDrawer {
     pub fn focus_input(&self) {
         self.input.grab_focus();
     }
+
+    #[cfg(feature = "vte-terminal")]
+    pub fn apply_theme(&self, fg: Option<&gdk4::RGBA>, bg: Option<&gdk4::RGBA>) {
+        self.vte.set_colors(fg, bg, &[]);
+    }
+
+    #[cfg(not(feature = "vte-terminal"))]
+    pub fn apply_theme(&self, _fg: Option<&gdk4::RGBA>, _bg: Option<&gdk4::RGBA>) {}
 }
 
 #[cfg(not(feature = "vte-terminal"))]

@@ -10,7 +10,7 @@ use gtk4::{
     GestureClick, Label, Orientation, Paned, PopoverMenuBar, Separator, Stack, ToggleButton,
 };
 
-use crate::app_config::{self, FmAppConfig, GtkConfig, ViewMode};
+use crate::app_config::{self, FmAppConfig, FmOpenMethod, GtkConfig, PanePrefs, ViewMode};
 use crate::bookmarks;
 use crate::connect_server;
 use crate::history::{HistoryManager, UndoAction};
@@ -18,16 +18,235 @@ use crate::kdeconnect;
 use crate::tab_page::FmTabPage;
 use crate::theme;
 use crate::ui::breadcrumb::BreadcrumbBar;
+use crate::ui::bulk_rename_dialog;
 use crate::ui::dialogs;
 use crate::ui::file_pane::{FilePane, PaneCallbacks};
 use crate::ui::info_panel::InfoPanel;
+use crate::ui::search_dialog::{self, SearchDialogCallbacks};
 use crate::ui::sidebar::{Sidebar, SidebarCallbacks};
 use crate::ui::terminal::TerminalDrawer;
+use crate::ui::transfer_dialog;
 use crate::vfs;
+use crate::volume_manager;
 
 struct Clipboard {
     cut: bool,
-    path: PathBuf,
+    paths: Vec<PathBuf>,
+}
+
+fn set_system_file_clipboard(paths: &[PathBuf], cut: bool) {
+    let Some(display) = gdk4::Display::default() else {
+        return;
+    };
+    let uris: Vec<String> = paths
+        .iter()
+        .map(|p| gio::File::for_path(p).uri().to_string())
+        .collect();
+    if uris.is_empty() {
+        return;
+    }
+    let gnome_payload = format!(
+        "{}\n{}",
+        if cut { "cut" } else { "copy" },
+        uris.join("\n")
+    );
+    let uri_list_payload = format!("{}\r\n", uris.join("\r\n"));
+    let p_gnome = gdk4::ContentProvider::for_bytes(
+        "x-special/gnome-copied-files",
+        &glib::Bytes::from_owned(gnome_payload.into_bytes()),
+    );
+    let p_uri = gdk4::ContentProvider::for_bytes(
+        "text/uri-list",
+        &glib::Bytes::from_owned(uri_list_payload.into_bytes()),
+    );
+    let union = gdk4::ContentProvider::new_union(&[p_gnome, p_uri]);
+    let _ = display.clipboard().set_content(Some(&union));
+}
+
+fn sort_field_to_conf(field: vfs::SortField) -> &'static str {
+    match field {
+        vfs::SortField::Name => "name",
+        vfs::SortField::Size => "size",
+        vfs::SortField::Modified => "mtime",
+        vfs::SortField::Type => "type",
+    }
+}
+
+fn sort_dir_to_conf(dir: vfs::SortDir) -> &'static str {
+    match dir {
+        vfs::SortDir::Asc => "ascending",
+        vfs::SortDir::Desc => "descending",
+    }
+}
+
+pub struct SharedAppState {
+    pub provider: CssProvider,
+    pub app_cfg: Rc<RefCell<FmAppConfig>>,
+    pub gtk_cfg: Rc<RefCell<GtkConfig>>,
+    pub system_dark: Rc<RefCell<bool>>,
+    pub portal_accent: Rc<RefCell<Option<String>>>,
+    portal_queried: std::cell::Cell<bool>,
+}
+
+impl SharedAppState {
+    pub fn init() -> Rc<Self> {
+        let app_cfg = Rc::new(RefCell::new(FmAppConfig::load_from_profile()));
+        let gtk_cfg = Rc::new(RefCell::new(GtkConfig::load_system()));
+        let env_dark = std::env::var("GTK_THEME")
+            .map(|t| t.to_lowercase().contains("dark"))
+            .unwrap_or(false);
+        let system_dark = Rc::new(RefCell::new(env_dark));
+        let portal_accent: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let provider = CssProvider::new();
+        theme::install_provider(&provider);
+        {
+            let cfg = app_cfg.borrow();
+            let gtk = gtk_cfg.borrow();
+            let is_dark = gtk.resolve_is_dark(cfg.theme_mode, env_dark);
+            theme::apply_theme(&provider, &gtk, cfg.theme_mode, is_dark, cfg.bg_alpha, None);
+        }
+
+        let state = Rc::new(Self {
+            provider,
+            app_cfg,
+            gtk_cfg,
+            system_dark,
+            portal_accent,
+            portal_queried: std::cell::Cell::new(false),
+        });
+        state.refresh_portal_async();
+        state
+    }
+
+    pub fn refresh_portal_async(self: &Rc<Self>) {
+        if self.portal_queried.replace(true) {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        kdeconnect::run_async(app_config::query_system_portal_appearance, move |(dark, accent)| {
+            if let Some(st) = weak.upgrade() {
+                let prev_dark = *st.system_dark.borrow();
+                let prev_accent = st.portal_accent.borrow().clone();
+                *st.system_dark.borrow_mut() = dark;
+                *st.portal_accent.borrow_mut() = accent.clone();
+                if prev_dark != dark || prev_accent != accent {
+                    st.apply_current_theme(None);
+                }
+            }
+        });
+    }
+
+    pub fn apply_current_theme(&self, alpha_override: Option<f64>) {
+        let cfg = self.app_cfg.borrow();
+        let gtk = self.gtk_cfg.borrow();
+        let alpha = alpha_override.unwrap_or(cfg.bg_alpha);
+        let is_dark = gtk.resolve_is_dark(cfg.theme_mode, *self.system_dark.borrow());
+        let accent = self.portal_accent.borrow();
+        theme::apply_theme(
+            &self.provider,
+            &gtk,
+            cfg.theme_mode,
+            is_dark,
+            alpha,
+            accent.as_deref(),
+        );
+    }
+
+    pub fn terminal_colors(
+        &self,
+        alpha_override: Option<f64>,
+    ) -> (Option<gdk4::RGBA>, Option<gdk4::RGBA>) {
+        let cfg = self.app_cfg.borrow();
+        let gtk = self.gtk_cfg.borrow();
+        let alpha = alpha_override.unwrap_or(cfg.bg_alpha);
+        let is_dark = gtk.resolve_is_dark(cfg.theme_mode, *self.system_dark.borrow());
+        let live_theme = gtk4::Settings::default()
+            .and_then(|s| s.gtk_theme_name())
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        theme::resolve_terminal_colors(&gtk, is_dark, alpha, &live_theme)
+    }
+}
+
+fn parse_default_sort(cfg: &FmAppConfig) -> (vfs::SortField, vfs::SortDir) {
+    let field = match cfg.sort_by.trim().to_lowercase().as_str() {
+        "size" => vfs::SortField::Size,
+        "mtime" => vfs::SortField::Modified,
+        "type" | "ext" => vfs::SortField::Type,
+        _ => vfs::SortField::Name,
+    };
+    let dir = if cfg.sort_type.eq_ignore_ascii_case("descending") {
+        vfs::SortDir::Desc
+    } else {
+        vfs::SortDir::Asc
+    };
+    (field, dir)
+}
+
+fn format_selection_status(entries: &[vfs::FileEntry], use_si: bool) -> String {
+    match entries.len() {
+        0 => String::new(),
+        1 => {
+            let e = &entries[0];
+            if e.is_dir {
+                format!("\"{}\" Folder", e.name)
+            } else {
+                format!(
+                    "\"{}\" ({}, {})",
+                    e.name,
+                    vfs::format_bytes_with(e.size, use_si),
+                    e.mime_label
+                )
+            }
+        }
+        n => {
+            let mut has_file = false;
+            let mut total_size = 0u64;
+            for e in entries {
+                if !e.is_dir {
+                    has_file = true;
+                    total_size = total_size.saturating_add(e.size);
+                }
+            }
+            if has_file {
+                format!(
+                    "{} items selected ({})",
+                    n,
+                    vfs::format_bytes_with(total_size, use_si)
+                )
+            } else {
+                format!("{} folders selected", n)
+            }
+        }
+    }
+}
+
+fn format_folder_status(cur_path: &std::path::Path, show_hidden: bool) -> String {
+    let (mut visible_n, mut hidden_n) = (0usize, 0usize);
+    if let Ok(iter) = std::fs::read_dir(cur_path) {
+        for ent in iter.flatten() {
+            let is_dot = ent.file_name().to_string_lossy().starts_with('.');
+            if is_dot {
+                hidden_n += 1;
+                if show_hidden {
+                    visible_n += 1;
+                }
+            } else {
+                visible_n += 1;
+            }
+        }
+    }
+    if hidden_n > 0 && !show_hidden {
+        format!("{} item(s) ({} hidden)", visible_n, hidden_n)
+    } else {
+        format!("{} item(s)", visible_n)
+    }
+}
+
+fn is_text_input_focused(win: &ApplicationWindow) -> bool {
+    gtk4::prelude::GtkWindowExt::focus(win)
+        .map(|fw| fw.is::<gtk4::Editable>() || fw.is::<gtk4::TextView>())
+        .unwrap_or(false)
 }
 
 fn build_menu_model() -> Menu {
@@ -47,6 +266,7 @@ fn build_menu_model() -> Menu {
     edit_menu.append(Some("Cu_t\tCtrl+X"), Some("win.cut"));
     edit_menu.append(Some("_Copy\tCtrl+C"), Some("win.copy"));
     edit_menu.append(Some("_Paste\tCtrl+V"), Some("win.paste"));
+    edit_menu.append(Some("Select _All\tCtrl+A"), Some("win.select-all"));
     edit_menu.append(Some("Re_name...\tF2"), Some("win.rename"));
     edit_menu.append(Some("Move to _Trash\tDel"), Some("win.trash"));
     edit_menu.append(Some("_Preferences"), Some("win.preferences"));
@@ -58,11 +278,23 @@ fn build_menu_model() -> Menu {
     view_menu.append(Some("_Icon View\tCtrl+1"), Some("win.view-icons"));
     view_menu.append(Some("_Compact View\tCtrl+2"), Some("win.view-compact"));
     view_menu.append(Some("_Detailed List View\tCtrl+3"), Some("win.view-details"));
+    let sort_menu = Menu::new();
+    sort_menu.append(Some("By _Name"), Some("win.sort-name"));
+    sort_menu.append(Some("By _Size"), Some("win.sort-size"));
+    sort_menu.append(Some("By _Modified"), Some("win.sort-modified"));
+    sort_menu.append(Some("By _Type"), Some("win.sort-type"));
+    sort_menu.append(Some("_Reverse Order"), Some("win.sort-reverse"));
+    view_menu.append_submenu(Some("_Sort"), &sort_menu);
     view_menu.append(Some("Side _Pane\tF9"), Some("win.toggle-sidebar"));
+    view_menu.append(Some("_Compact Side Pane"), Some("win.toggle-sidebar-compact"));
     view_menu.append(Some("_Split View\tF3"), Some("win.toggle-split"));
     view_menu.append(Some("_Info Panel\tF11"), Some("win.toggle-info"));
     view_menu.append(Some("Status _Bar\tCtrl+B"), Some("win.toggle-statusbar"));
     view_menu.append(Some("_Filter Bar\tCtrl+I"), Some("win.toggle-filter"));
+    view_menu.append(
+        Some("Save _View Properties for This Folder"),
+        Some("win.save-folder-props"),
+    );
     menubar.append_submenu(Some("_View"), &view_menu);
 
     let bookmarks_menu = Menu::new();
@@ -73,11 +305,13 @@ fn build_menu_model() -> Menu {
     go_menu.append(Some("_Back\tAlt+Left"), Some("win.go-back"));
     go_menu.append(Some("_Forward\tAlt+Right"), Some("win.go-forward"));
     go_menu.append(Some("_Parent Folder\tAlt+Up"), Some("win.go-up"));
+    go_menu.append(Some("_Favorites (Home)"), Some("win.go-favorites"));
     go_menu.append(Some("_Home Folder\tAlt+Home"), Some("win.go-home"));
     go_menu.append(Some("_Connect to Server..."), Some("win.connect-server"));
     menubar.append_submenu(Some("_Go"), &go_menu);
 
     let tools_menu = Menu::new();
+    tools_menu.append(Some("_Search Files...\tCtrl+F"), Some("win.search"));
     tools_menu.append(Some("Open _Terminal Here\tF4"), Some("win.toggle-terminal"));
     tools_menu.append(
         Some("_Refresh Valent / KDE Connect Devices"),
@@ -92,25 +326,14 @@ fn build_menu_model() -> Menu {
     menubar
 }
 
-pub fn build_main_window(app: &Application) {
-    build_main_window_with_paths(app, Vec::new());
-}
-
-pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBuf>) {
-    let app_cfg = Rc::new(RefCell::new(FmAppConfig::load_from_profile()));
-    let gtk_cfg = Rc::new(RefCell::new(GtkConfig::load_system()));
-    let system_dark = Rc::new(RefCell::new(app_config::query_system_prefers_dark()));
+pub fn build_main_window_with_state(
+    app: &Application,
+    shared: &Rc<SharedAppState>,
+    initial_paths: Vec<PathBuf>,
+) {
+    let app_cfg = shared.app_cfg.clone();
     let history = Rc::new(RefCell::new(HistoryManager::new(40)));
     let clipboard: Rc<RefCell<Option<Clipboard>>> = Rc::new(RefCell::new(None));
-
-    let provider = Rc::new(CssProvider::new());
-    theme::install_provider(&provider);
-    {
-        let cfg = app_cfg.borrow();
-        let gtk = gtk_cfg.borrow();
-        let is_dark = gtk.resolve_is_dark(cfg.theme_mode, *system_dark.borrow());
-        theme::apply_theme(&provider, &gtk, cfg.theme_mode, is_dark, cfg.bg_alpha);
-    }
 
     let window = ApplicationWindow::builder()
         .application(app)
@@ -166,6 +389,7 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
         })
     };
     let toolbar_breadcrumb = Rc::new(BreadcrumbBar::new(toolbar_nav_fn.clone()));
+    toolbar_breadcrumb.set_force_entry(!app_cfg.borrow().pathbar_mode_buttons);
 
     // 2. Classic PCManFM Toolbar with unified Path Bar
     let toolbar = GtkBox::new(Orientation::Horizontal, 4);
@@ -188,6 +412,9 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
     let up_btn = Button::from_icon_name("go-up-symbolic");
     up_btn.add_css_class("flat");
     up_btn.set_tooltip_text(Some("Parent Folder (Alt+Up)"));
+    let home_btn = Button::from_icon_name("go-home-symbolic");
+    home_btn.add_css_class("flat");
+    home_btn.set_tooltip_text(Some("Home / Favorites"));
     let refresh_btn = Button::from_icon_name("view-refresh-symbolic");
     refresh_btn.add_css_class("flat");
     refresh_btn.set_tooltip_text(Some("Reload (F5)"));
@@ -216,6 +443,10 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
     view_group.append(&compact_btn);
     view_group.append(&details_btn);
 
+    let search_btn = Button::from_icon_name("system-search-symbolic");
+    search_btn.add_css_class("flat");
+    search_btn.set_tooltip_text(Some("Semantic & Exact File Search (Ctrl+F)"));
+
     let split_btn = Button::from_icon_name("view-dual-symbolic");
     split_btn.add_css_class("flat");
     split_btn.set_tooltip_text(Some("Split View (F3)"));
@@ -233,15 +464,18 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
     toolbar.append(&back_btn);
     toolbar.append(&fwd_btn);
     toolbar.append(&up_btn);
+    toolbar.append(&home_btn);
     toolbar.append(&refresh_btn);
     toolbar.append(&Separator::new(Orientation::Vertical));
     toolbar.append(&view_group);
     toolbar.append(&Separator::new(Orientation::Vertical));
     toolbar.append(&toolbar_breadcrumb.root);
     toolbar.append(&Separator::new(Orientation::Vertical));
+    toolbar.append(&search_btn);
     toolbar.append(&split_btn);
     toolbar.append(&term_btn);
     toolbar.append(&prefs_btn);
+    toolbar.set_visible(app_cfg.borrow().tb.visible);
     root.append(&toolbar);
 
     // Body layout: Sidebar | Center (TabBar + Panes + Terminal) | Info Panel
@@ -284,6 +518,13 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
     let rebuild_tabs_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
     let create_tab_slot: Rc<RefCell<Option<Rc<dyn Fn(PathBuf)>>>> = Rc::new(RefCell::new(None));
     let toggle_hidden_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+    let sidebar_slot: Rc<RefCell<Option<(Rc<Sidebar>, SidebarCallbacks)>>> =
+        Rc::new(RefCell::new(None));
+    let left_paned_slot: Rc<RefCell<Option<Paned>>> = Rc::new(RefCell::new(None));
+    let sidebar_user_compact: Rc<std::cell::Cell<Option<bool>>> =
+        Rc::new(std::cell::Cell::new(None));
+    let snapping_sidebar: Rc<std::cell::Cell<bool>> = Rc::new(std::cell::Cell::new(false));
+    let info_auto_hidden: Rc<std::cell::Cell<bool>> = Rc::new(std::cell::Cell::new(false));
     let cached_devices: Rc<RefCell<Vec<kdeconnect::KdeDevice>>> = Rc::new(RefCell::new(Vec::new()));
 
     let active_tab_fn: Rc<dyn Fn() -> Rc<FmTabPage>> = {
@@ -301,6 +542,9 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
         Rc::new(move || at().active_pane())
     };
 
+    let fs_cache: Rc<RefCell<(Option<PathBuf>, bool, String)>> =
+        Rc::new(RefCell::new((None, false, String::new())));
+
     let sync_window_summary: Rc<dyn Fn()> = {
         let at = active_tab_fn.clone();
         let win = window.clone();
@@ -313,68 +557,90 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
         let dbtn = details_btn.clone();
         let tb_bc = toolbar_breadcrumb.clone();
         let tb_nav = toolbar_nav_fn.clone();
+        let cfg_sync = app_cfg.clone();
+        let fs_cache_ref = fs_cache;
         Rc::new(move || {
             let tab = at();
             let is_split = *tab.split_view.borrow();
+            let (force_entry, show_full_title, use_si) = {
+                let c = cfg_sync.borrow();
+                (
+                    !c.pathbar_mode_buttons,
+                    c.show_full_path_in_title,
+                    c.use_si_units,
+                )
+            };
             tab.left.set_breadcrumb_visible(is_split);
             tab.right.set_breadcrumb_visible(is_split);
+            tab.left.set_breadcrumb_force_entry(force_entry);
+            tab.right.set_breadcrumb_force_entry(force_entry);
 
             let pane = tab.active_pane();
-            let (cur_path, show_hidden, cur_view) = {
+            let (cur_path, show_hidden, cur_view, is_home) = {
                 let st = pane.state.borrow();
-                (st.path.clone(), st.show_hidden, st.view_mode)
+                (st.path.clone(), st.show_hidden, st.view_mode, st.is_home)
             };
-            tb_bc.set_path(&cur_path, true, tb_nav.clone());
-
-            let folder_name = cur_path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "/".to_string());
-            win.set_title(Some(&format!("{} — PCManFM", folder_name)));
-
-            let (mut visible_n, mut hidden_n) = (0usize, 0usize);
-            if let Ok(iter) = std::fs::read_dir(&cur_path) {
-                for ent in iter.flatten() {
-                    let is_dot = ent.file_name().to_string_lossy().starts_with('.');
-                    if is_dot {
-                        hidden_n += 1;
-                        if show_hidden {
-                            visible_n += 1;
-                        }
-                    } else {
-                        visible_n += 1;
-                    }
-                }
-            }
-            if hidden_n > 0 && !show_hidden {
-                slbl.set_text(&format!("{} item(s) ({} hidden)", visible_n, hidden_n));
+            tb_bc.set_force_entry(force_entry);
+            if is_home {
+                tb_bc.set_home(true);
+                win.set_title(Some("Home — PCManFM"));
+                slbl.set_text("Quick Access — Home");
+                clbl.set_text("");
             } else {
-                slbl.set_text(&format!("{} item(s)", visible_n));
-            }
+                tb_bc.set_path(&cur_path, true, tb_nav.clone());
 
-            let fs_text = gio::File::for_path(&cur_path)
-                .query_filesystem_info(
-                    "filesystem::free,filesystem::size",
-                    gio::Cancellable::NONE,
-                )
-                .ok()
-                .and_then(|info| {
-                    if info.has_attribute("filesystem::free")
-                        && info.has_attribute("filesystem::size")
-                    {
-                        let free = info.attribute_uint64("filesystem::free");
-                        let total = info.attribute_uint64("filesystem::size");
-                        Some(format!(
-                            "Free space: {} (Total: {})",
-                            vfs::format_bytes(free),
-                            vfs::format_bytes(total)
-                        ))
+                let title_part = if show_full_title {
+                    cur_path.to_string_lossy().to_string()
+                } else {
+                    cur_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "/".to_string())
+                };
+                win.set_title(Some(&format!("{} — PCManFM", title_part)));
+
+                let selected = pane.selected_entries();
+                if !selected.is_empty() {
+                    slbl.set_text(&format_selection_status(&selected, use_si));
+                } else {
+                    slbl.set_text(&format_folder_status(&cur_path, show_hidden));
+                }
+
+                let fs_text = {
+                    let cache = fs_cache_ref.borrow();
+                    if cache.0.as_deref() == Some(cur_path.as_path()) && cache.1 == use_si {
+                        cache.2.clone()
                     } else {
-                        None
+                        drop(cache);
+                        let queried = gio::File::for_path(&cur_path)
+                            .query_filesystem_info(
+                                "filesystem::free,filesystem::size",
+                                gio::Cancellable::NONE,
+                            )
+                            .ok()
+                            .and_then(|info| {
+                                if info.has_attribute("filesystem::free")
+                                    && info.has_attribute("filesystem::size")
+                                {
+                                    let free = info.attribute_uint64("filesystem::free");
+                                    let total = info.attribute_uint64("filesystem::size");
+                                    Some(format!(
+                                        "Free space: {} (Total: {})",
+                                        vfs::format_bytes_with(free, use_si),
+                                        vfs::format_bytes_with(total, use_si)
+                                    ))
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or_default();
+                        *fs_cache_ref.borrow_mut() =
+                            (Some(cur_path.clone()), use_si, queried.clone());
+                        queried
                     }
-                })
-                .unwrap_or_default();
-            clbl.set_text(&fs_text);
+                };
+                clbl.set_text(&fs_text);
+            }
 
             match cur_view {
                 ViewMode::Icons => ibtn.set_active(true),
@@ -406,56 +672,75 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
         Rc::new(move || {
             let tab = at();
             let is_left = *tab.active_is_left.borrow();
+            let is_split = *tab.split_view.borrow();
             tab.left.refresh(is_left);
-            tab.right.refresh(!is_left);
+            if is_split {
+                tab.right.refresh(!is_left);
+            }
             sync();
         })
     };
 
     let do_drop_files: Rc<dyn Fn(Vec<PathBuf>, PathBuf, bool)> = {
+        let win_drop = window.clone();
+        let cfg_drop = app_cfg.clone();
         let hist = history.clone();
         let rb = refresh_active.clone();
         let st = set_status.clone();
         let er = show_error.clone();
         Rc::new(move |sources, dest_dir, is_copy| {
-            let mut moved_or_copied = 0usize;
-            let mut first_err: Option<String> = None;
-            for src in sources {
-                let res = if is_copy {
-                    vfs::copy_recursive(&src, &dest_dir)
-                } else {
-                    vfs::move_path(&src, &dest_dir)
-                };
-                match res {
-                    Ok(to) => {
-                        moved_or_copied += 1;
+            let use_si = cfg_drop.borrow().si_unit;
+            let hist_d = hist.clone();
+            let rb_d = rb.clone();
+            let st_d = st.clone();
+            let er_d = er.clone();
+            transfer_dialog::start_transfer(
+                &win_drop,
+                sources,
+                dest_dir,
+                is_copy,
+                use_si,
+                Rc::new(move |outcome| {
+                    let count = outcome.completed.len();
+                    for item in outcome.completed {
                         if is_copy {
-                            hist.borrow_mut().push(UndoAction::Created { path: to });
+                            hist_d
+                                .borrow_mut()
+                                .push(UndoAction::Created { path: item.dst });
                         } else {
-                            hist.borrow_mut().push(UndoAction::Moved { from: src, to });
+                            hist_d.borrow_mut().push(UndoAction::Moved {
+                                from: item.src,
+                                to: item.dst,
+                            });
                         }
                     }
-                    Err(e) => {
-                        if first_err.is_none() {
-                            first_err = Some(e.to_string());
+                    if count > 0 {
+                        rb_d();
+                    }
+                    if outcome.cancelled {
+                        st_d(format!(
+                            "Transfer cancelled ({} completed, {} skipped)",
+                            count, outcome.skipped
+                        ));
+                    } else if count > 0 || outcome.skipped > 0 {
+                        let verb = if is_copy { "Copied" } else { "Moved" };
+                        if outcome.skipped > 0 {
+                            st_d(format!(
+                                "{} {} item(s), skipped {}",
+                                verb, count, outcome.skipped
+                            ));
+                        } else {
+                            st_d(format!("{} {} item(s)", verb, count));
                         }
                     }
-                }
-            }
-            if moved_or_copied > 0 {
-                rb();
-                st(format!(
-                    "{} {} item(s)",
-                    if is_copy { "Copied" } else { "Moved" },
-                    moved_or_copied
-                ));
-            }
-            if let Some(msg) = first_err {
-                er(
-                    if is_copy { "Copy Failed" } else { "Move Failed" }.into(),
-                    msg,
-                );
-            }
+                    if let Some(msg) = outcome.first_error {
+                        er_d(
+                            if is_copy { "Copy Failed" } else { "Move Failed" }.into(),
+                            msg,
+                        );
+                    }
+                }),
+            );
         })
     };
 
@@ -479,6 +764,7 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
         let th_slot = toggle_hidden_slot.clone();
         let tm_slot = term_slot.clone();
         let cd_ref = cached_devices.clone();
+        let sb_slot_ref = sidebar_slot.clone();
 
         Rc::new(move |initial_path: PathBuf| {
             let tab_num = {
@@ -520,32 +806,52 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
                 let tm_cb = tm_slot.clone();
                 let devs_sel = cd_ref.clone();
                 let devs_ctx = cd_ref.clone();
+                let devs_upd = cd_ref.clone();
+                let sb_slot_upd = sb_slot_ref.clone();
 
                 let ip = ip_slot.clone();
+                let slbl_sel = status_lbl.clone();
+                let lp_sel = left_slot.clone();
+                let rp_sel = right_slot.clone();
+                let al_sel = active_left_flag.clone();
                 let status_sel = status_ref.clone();
                 let err_sel = err_ref.clone();
                 let hist_sel = hist_ref.clone();
                 let rb_sel = rb_ref.clone();
+                let cfg_sel = cfg_ref.clone();
+                let cfg_it = cfg_ref.clone();
+                let win_it = win_ref.clone();
                 let hist_tr = hist_ref.clone();
                 let rb_tr = rb_ref.clone();
                 let status_tr = status_ref.clone();
                 let err_tr = err_ref.clone();
+                let cfg_tr = cfg_ref.clone();
+                let win_tr = win_ref.clone();
                 let rb_rs = rb_ref.clone();
                 let status_rs = status_ref.clone();
                 let err_rs = err_ref.clone();
                 let rb_dp = rb_ref.clone();
                 let status_dp = status_ref.clone();
                 let err_dp = err_ref.clone();
+                let cfg_dp = cfg_ref.clone();
+                let win_dp = win_ref.clone();
                 let win_ren = win_ref.clone();
                 let hist_ren = hist_ref.clone();
                 let rb_ren = rb_ref.clone();
                 let status_ren = status_ref.clone();
                 let err_ren = err_ref.clone();
+                let win_br = win_ref.clone();
+                let hist_br = hist_ref.clone();
+                let rb_br = rb_ref.clone();
+                let status_br = status_ref.clone();
+                let err_br = err_ref.clone();
                 let clip_cp = clip_ref.clone();
                 let status_cp = status_ref.clone();
                 let clip_ct = clip_ref.clone();
                 let status_ct = status_ref.clone();
                 let clip_pa = clip_ref.clone();
+                let win_pa = win_ref.clone();
+                let cfg_pa = cfg_ref.clone();
                 let hist_pa = hist_ref.clone();
                 let rb_pa = rb_ref.clone();
                 let status_pa = status_ref.clone();
@@ -563,6 +869,9 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
                 let rb_nfi = rb_ref.clone();
                 let status_nfi = status_ref.clone();
                 let err_nfi = err_ref.clone();
+                let status_sfp = status_ref.clone();
+                let err_sfp = err_ref.clone();
+                let hist_arc = hist_ref.clone();
                 let err_open = err_ref.clone();
 
                 PaneCallbacks {
@@ -592,12 +901,37 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
                             cb(path);
                         }
                     }),
-                    on_selection_changed: Rc::new(move |entry_opt| {
+                    on_selection_changed: Rc::new(move |entries| {
+                        let is_active_pane = *al_sel.borrow() == is_left;
+                        if is_active_pane {
+                            if entries.is_empty() {
+                                let pane_opt = if is_left {
+                                    lp_sel.borrow().clone()
+                                } else {
+                                    rp_sel.borrow().clone()
+                                };
+                                if let Some(p) = pane_opt {
+                                    let (cur_path, show_hidden, is_home) = {
+                                        let st = p.state.borrow();
+                                        (st.path.clone(), st.show_hidden, st.is_home)
+                                    };
+                                    if is_home {
+                                        slbl_sel.set_text("Quick Access — Home");
+                                    } else {
+                                        slbl_sel.set_text(&format_folder_status(&cur_path, show_hidden));
+                                    }
+                                }
+                            } else {
+                                let use_si = cfg_sel.borrow().use_si_units;
+                                slbl_sel.set_text(&format_selection_status(&entries, use_si));
+                            }
+                        }
+
                         if let Some(info) = ip.borrow().as_ref() {
                             if !info.root.is_visible() {
                                 return;
                             }
-                            match entry_opt {
+                            match entries.last() {
                                 Some(entry) => {
                                     let devs = devs_sel.borrow().clone();
                                     let lp_r = lp_open.clone();
@@ -625,25 +959,66 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
                                     let hist_info_t = hist_sel.clone();
                                     let rb_info_t = rb_sel.clone();
                                     let ip_t = ip.clone();
+                                    let win_t = win_it.clone();
+                                    let cfg_t = cfg_it.clone();
                                     let trash_cb: Rc<dyn Fn(PathBuf)> = Rc::new(move |path| {
-                                        match vfs::move_to_trash(&path) {
-                                            Ok(tp) => {
-                                                hist_info_t.borrow_mut().push(UndoAction::Trashed {
-                                                    original: path,
-                                                    trash_path: tp,
-                                                });
-                                                rb_info_t();
-                                                if let Some(p) = ip_t.borrow().as_ref() {
-                                                    p.show_empty();
+                                        let exec: Rc<dyn Fn()> = {
+                                            let p = path.clone();
+                                            let h = hist_info_t.clone();
+                                            let rb = rb_info_t.clone();
+                                            let ip_r = ip_t.clone();
+                                            let st = status_t.clone();
+                                            let er = err_t.clone();
+                                            Rc::new(move || match vfs::move_to_trash(&p) {
+                                                Ok(tp) => {
+                                                    h.borrow_mut().push(UndoAction::Trashed {
+                                                        original: p.clone(),
+                                                        trash_path: tp,
+                                                    });
+                                                    rb();
+                                                    if let Some(panel) = ip_r.borrow().as_ref() {
+                                                        panel.show_empty();
+                                                    }
+                                                    st("Moved to Trash".into());
                                                 }
-                                                status_t("Moved to Trash".into());
-                                            }
-                                            Err(e) => err_t("Trash Failed".into(), e.to_string()),
+                                                Err(e) => er("Trash Failed".into(), e.to_string()),
+                                            })
+                                        };
+                                        if cfg_t.borrow().confirm_trash {
+                                            let name = path
+                                                .file_name()
+                                                .map(|n| n.to_string_lossy().to_string())
+                                                .unwrap_or_else(|| {
+                                                    path.to_string_lossy().to_string()
+                                                });
+                                            dialogs::show_confirm_dialog(
+                                                &win_t,
+                                                "Move to Trash",
+                                                &format!("Move \"{}\" to Trash?", name),
+                                                "Move to Trash",
+                                                false,
+                                                exec,
+                                            );
+                                        } else {
+                                            exec();
                                         }
                                     });
+                                    let (prev_img, prev_txt, use_si, date_fmt) = {
+                                        let c = cfg_sel.borrow();
+                                        (
+                                            c.preview_images_in_info,
+                                            c.preview_text_in_info,
+                                            c.use_si_units,
+                                            c.date_format,
+                                        )
+                                    };
                                     info.show_entry(
-                                        &entry,
+                                        entry,
                                         &devs,
+                                        prev_img,
+                                        prev_txt,
+                                        use_si,
+                                        date_fmt,
                                         open_cb,
                                         trash_cb,
                                         status_sel.clone(),
@@ -659,30 +1034,157 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
                             err_open("Open File Failed".into(), e.to_string());
                         }
                     }),
-                    on_trash: Rc::new(move |path| match vfs::move_to_trash(&path) {
-                        Ok(tp) => {
-                            hist_tr.borrow_mut().push(UndoAction::Trashed {
-                                original: path,
-                                trash_path: tp,
-                            });
-                            rb_tr();
-                            status_tr("Moved to Trash".into());
+                    on_trash: Rc::new(move |paths| {
+                        if paths.is_empty() {
+                            return;
                         }
-                        Err(e) => err_tr("Move to Trash Failed".into(), e.to_string()),
+                        let exec: Rc<dyn Fn()> = {
+                            let paths = paths.clone();
+                            let h = hist_tr.clone();
+                            let r = rb_tr.clone();
+                            let s = status_tr.clone();
+                            let er = err_tr.clone();
+                            Rc::new(move || {
+                                let mut count = 0usize;
+                                let mut first_err: Option<String> = None;
+                                for path in &paths {
+                                    match vfs::move_to_trash(path) {
+                                        Ok(tp) => {
+                                            count += 1;
+                                            h.borrow_mut().push(UndoAction::Trashed {
+                                                original: path.clone(),
+                                                trash_path: tp,
+                                            });
+                                        }
+                                        Err(e) => {
+                                            if first_err.is_none() {
+                                                first_err = Some(e.to_string());
+                                            }
+                                        }
+                                    }
+                                }
+                                if count > 0 {
+                                    r();
+                                    s(if count == 1 {
+                                        "Moved to Trash".into()
+                                    } else {
+                                        format!("Moved {} items to Trash", count)
+                                    });
+                                }
+                                if let Some(msg) = first_err {
+                                    er("Move to Trash Failed".into(), msg);
+                                }
+                            })
+                        };
+                        if cfg_tr.borrow().confirm_trash {
+                            let msg = if paths.len() == 1 {
+                                let name = paths[0]
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| paths[0].to_string_lossy().to_string());
+                                format!("Move \"{}\" to Trash?", name)
+                            } else {
+                                format!("Move {} selected items to Trash?", paths.len())
+                            };
+                            dialogs::show_confirm_dialog(
+                                &win_tr,
+                                "Move to Trash",
+                                &msg,
+                                "Move to Trash",
+                                false,
+                                exec,
+                            );
+                        } else {
+                            exec();
+                        }
                     }),
-                    on_restore: Rc::new(move |path| match vfs::restore_from_trash(&path) {
-                        Ok(_) => {
+                    on_restore: Rc::new(move |paths| {
+                        let mut count = 0usize;
+                        let mut first_err: Option<String> = None;
+                        for path in paths {
+                            match vfs::restore_from_trash(&path) {
+                                Ok(_) => count += 1,
+                                Err(e) => {
+                                    if first_err.is_none() {
+                                        first_err = Some(e.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        if count > 0 {
                             rb_rs();
-                            status_rs("Restored from Trash".into());
+                            status_rs(if count == 1 {
+                                "Restored from Trash".into()
+                            } else {
+                                format!("Restored {} items from Trash", count)
+                            });
                         }
-                        Err(e) => err_rs("Restore Failed".into(), e.to_string()),
+                        if let Some(msg) = first_err {
+                            err_rs("Restore Failed".into(), msg);
+                        }
                     }),
-                    on_delete_perm: Rc::new(move |path| match vfs::remove_permanent(&path) {
-                        Ok(()) => {
-                            rb_dp();
-                            status_dp("Deleted permanently".into());
+                    on_delete_perm: Rc::new(move |paths| {
+                        if paths.is_empty() {
+                            return;
                         }
-                        Err(e) => err_dp("Delete Failed".into(), e.to_string()),
+                        let exec: Rc<dyn Fn()> = {
+                            let paths = paths.clone();
+                            let r = rb_dp.clone();
+                            let s = status_dp.clone();
+                            let er = err_dp.clone();
+                            Rc::new(move || {
+                                let mut count = 0usize;
+                                let mut first_err: Option<String> = None;
+                                for path in &paths {
+                                    match vfs::remove_permanent(path) {
+                                        Ok(()) => count += 1,
+                                        Err(e) => {
+                                            if first_err.is_none() {
+                                                first_err = Some(e.to_string());
+                                            }
+                                        }
+                                    }
+                                }
+                                if count > 0 {
+                                    r();
+                                    s(if count == 1 {
+                                        "Deleted permanently".into()
+                                    } else {
+                                        format!("Deleted {} items permanently", count)
+                                    });
+                                }
+                                if let Some(msg) = first_err {
+                                    er("Delete Failed".into(), msg);
+                                }
+                            })
+                        };
+                        if cfg_dp.borrow().confirm_delete {
+                            let msg = if paths.len() == 1 {
+                                let name = paths[0]
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| paths[0].to_string_lossy().to_string());
+                                format!(
+                                    "Permanently delete \"{}\"?\nThis bypasses the Trash and cannot be undone.",
+                                    name
+                                )
+                            } else {
+                                format!(
+                                    "Permanently delete {} selected items?\nThis bypasses the Trash and cannot be undone.",
+                                    paths.len()
+                                )
+                            };
+                            dialogs::show_confirm_dialog(
+                                &win_dp,
+                                "Delete Permanently",
+                                &msg,
+                                "Delete Permanently",
+                                true,
+                                exec,
+                            );
+                        } else {
+                            exec();
+                        }
                     }),
                     on_rename: Rc::new(move |path| {
                         let current = path
@@ -712,35 +1214,164 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
                             }),
                         );
                     }),
-                    on_copy: Rc::new(move |path| {
-                        *clip_cp.borrow_mut() = Some(Clipboard { cut: false, path });
-                        status_cp("Copied to clipboard".into());
+                    on_bulk_rename: Rc::new(move |paths| {
+                        let h = hist_br.clone();
+                        let r = rb_br.clone();
+                        let s = status_br.clone();
+                        let er = err_br.clone();
+                        bulk_rename_dialog::show_bulk_rename_dialog(
+                            &win_br,
+                            paths,
+                            Rc::new(move |renamed, first_err| {
+                                let n = renamed.len();
+                                for (from, to) in renamed {
+                                    h.borrow_mut().push(UndoAction::Renamed { from, to });
+                                }
+                                if n > 0 {
+                                    r();
+                                    s(format!("Renamed {} item(s)", n));
+                                }
+                                if let Some(msg) = first_err {
+                                    er("Bulk Rename Warning".into(), msg);
+                                }
+                            }),
+                        );
                     }),
-                    on_cut: Rc::new(move |path| {
-                        *clip_ct.borrow_mut() = Some(Clipboard { cut: true, path });
-                        status_ct("Cut to clipboard".into());
+                    on_copy: Rc::new(move |paths| {
+                        let n = paths.len();
+                        set_system_file_clipboard(&paths, false);
+                        *clip_cp.borrow_mut() = Some(Clipboard { cut: false, paths });
+                        status_cp(if n == 1 {
+                            "Copied to clipboard".into()
+                        } else {
+                            format!("Copied {} items to clipboard", n)
+                        });
+                    }),
+                    on_cut: Rc::new(move |paths| {
+                        let n = paths.len();
+                        set_system_file_clipboard(&paths, true);
+                        *clip_ct.borrow_mut() = Some(Clipboard { cut: true, paths });
+                        status_ct(if n == 1 {
+                            "Cut to clipboard".into()
+                        } else {
+                            format!("Cut {} items to clipboard", n)
+                        });
                     }),
                     on_paste: Rc::new(move |dest_dir| {
-                        let maybe = clip_pa.borrow().as_ref().map(|c| (c.cut, c.path.clone()));
-                        let Some((is_cut, src)) = maybe else { return };
-                        let res = if is_cut {
-                            vfs::move_path(&src, &dest_dir)
-                        } else {
-                            vfs::copy_recursive(&src, &dest_dir)
-                        };
-                        match res {
-                            Ok(to) => {
-                                if is_cut {
-                                    *clip_pa.borrow_mut() = None;
-                                    hist_pa.borrow_mut().push(UndoAction::Moved { from: src, to });
-                                } else {
-                                    hist_pa.borrow_mut().push(UndoAction::Created { path: to });
-                                }
-                                rb_pa();
-                                status_pa(if is_cut { "Moved item" } else { "Copied item" }.into());
-                            }
-                            Err(e) => err_pa("Paste Failed".into(), e.to_string()),
+                        let use_si = cfg_pa.borrow().si_unit;
+                        let maybe = clip_pa.borrow().as_ref().map(|c| (c.cut, c.paths.clone()));
+                        if let Some((is_cut, srcs)) = maybe {
+                            let clip_done = clip_pa.clone();
+                            let hist_done = hist_pa.clone();
+                            let rb_done = rb_pa.clone();
+                            let st_done = status_pa.clone();
+                            let er_done = err_pa.clone();
+                            transfer_dialog::start_transfer(
+                                &win_pa,
+                                srcs,
+                                dest_dir,
+                                !is_cut,
+                                use_si,
+                                Rc::new(move |outcome| {
+                                    let count = outcome.completed.len();
+                                    for item in outcome.completed {
+                                        if is_cut {
+                                            hist_done.borrow_mut().push(UndoAction::Moved {
+                                                from: item.src,
+                                                to: item.dst,
+                                            });
+                                        } else {
+                                            hist_done
+                                                .borrow_mut()
+                                                .push(UndoAction::Created { path: item.dst });
+                                        }
+                                    }
+                                    if is_cut && count > 0 {
+                                        *clip_done.borrow_mut() = None;
+                                    }
+                                    if count > 0 {
+                                        rb_done();
+                                    }
+                                    if outcome.cancelled {
+                                        st_done(format!(
+                                            "Paste cancelled ({} completed, {} skipped)",
+                                            count, outcome.skipped
+                                        ));
+                                    } else if count > 0 || outcome.skipped > 0 {
+                                        let verb = if is_cut { "Moved" } else { "Copied" };
+                                        if outcome.skipped > 0 {
+                                            st_done(format!(
+                                                "{} {} item(s), skipped {}",
+                                                verb, count, outcome.skipped
+                                            ));
+                                        } else if count == 1 {
+                                            st_done(format!("{} item", verb));
+                                        } else {
+                                            st_done(format!("{} {} items", verb, count));
+                                        }
+                                    }
+                                    if let Some(msg) = outcome.first_error {
+                                        er_done("Paste Failed".into(), msg);
+                                    }
+                                }),
+                            );
+                            return;
                         }
+                        // Fallback: read external file list from system clipboard (Firefox, Nautilus, Dolphin, etc.)
+                        let Some(display) = gdk4::Display::default() else {
+                            return;
+                        };
+                        let win_ext = win_pa.clone();
+                        let hist_ext = hist_pa.clone();
+                        let rb_ext = rb_pa.clone();
+                        let st_ext = status_pa.clone();
+                        let er_ext = err_pa.clone();
+                        display.clipboard().read_value_async(
+                            gdk4::FileList::static_type(),
+                            glib::Priority::DEFAULT,
+                            gio::Cancellable::NONE,
+                            move |res| {
+                                let Ok(val) = res else { return };
+                                let Ok(file_list) = val.get::<gdk4::FileList>() else {
+                                    return;
+                                };
+                                let srcs: Vec<PathBuf> = file_list
+                                    .files()
+                                    .into_iter()
+                                    .filter_map(|f| f.path())
+                                    .collect();
+                                if srcs.is_empty() {
+                                    return;
+                                }
+                                let h2 = hist_ext.clone();
+                                let r2 = rb_ext.clone();
+                                let s2 = st_ext.clone();
+                                let e2 = er_ext.clone();
+                                transfer_dialog::start_transfer(
+                                    &win_ext,
+                                    srcs,
+                                    dest_dir,
+                                    true,
+                                    use_si,
+                                    Rc::new(move |outcome| {
+                                        let count = outcome.completed.len();
+                                        for item in outcome.completed {
+                                            h2.borrow_mut()
+                                                .push(UndoAction::Created { path: item.dst });
+                                        }
+                                        if count > 0 {
+                                            r2();
+                                            s2(format!("Copied {} item(s) from clipboard", count));
+                                        } else if outcome.cancelled {
+                                            s2("Paste cancelled".into());
+                                        }
+                                        if let Some(msg) = outcome.first_error {
+                                            e2("Paste Failed".into(), msg);
+                                        }
+                                    }),
+                                );
+                            },
+                        );
                     }),
                     on_drop_files: drop_cb,
                     on_properties: Rc::new(move |path| {
@@ -802,30 +1433,80 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
                             cb();
                         }
                     }),
+                    on_save_folder_props: Rc::new(
+                        move |dir, view_mode, show_hidden, sort_field, sort_dir| {
+                            match FmAppConfig::save_config_for_path(
+                                &dir,
+                                view_mode,
+                                show_hidden,
+                                sort_field_to_conf(sort_field),
+                                sort_dir_to_conf(sort_dir),
+                            ) {
+                                Ok(()) => status_sfp(format!(
+                                    "Saved view properties to {}",
+                                    dir.join(".directory").display()
+                                )),
+                                Err(e) => err_sfp(
+                                    "Save Folder Properties Failed".into(),
+                                    e.to_string(),
+                                ),
+                            }
+                        },
+                    ),
+                    on_archive_created: Rc::new(move |path| {
+                        hist_arc.borrow_mut().push(UndoAction::Created { path });
+                    }),
                     on_status: status_ref.clone(),
                     on_error: err_ref.clone(),
                     get_devices: Rc::new(move || devs_ctx.borrow().clone()),
+                    on_devices_updated: Rc::new(move |devs| {
+                        *devs_upd.borrow_mut() = devs.clone();
+                        if let Some((sb, cbs)) = sb_slot_upd.borrow().as_ref() {
+                            sb.populate_kde_devices(devs, cbs);
+                        }
+                    }),
                 }
             };
 
             let lp_slot: Rc<RefCell<Option<Rc<FilePane>>>> = Rc::new(RefCell::new(None));
             let rp_slot: Rc<RefCell<Option<Rc<FilePane>>>> = Rc::new(RefCell::new(None));
             let cfg_snap = cfg_ref.borrow().clone();
+            let pane_prefs = PanePrefs::from(&cfg_snap);
+            let (def_sort_field, def_sort_dir) = parse_default_sort(&cfg_snap);
 
             let left_pane = FilePane::new(
                 initial_path.clone(),
                 cfg_snap.show_hidden,
                 cfg_snap.dirs_first,
+                cfg_snap.focus_previous,
                 cfg_snap.view_mode,
+                pane_prefs,
+                true,
                 make_pane_cbs(true, active_is_left.clone(), lp_slot.clone(), rp_slot.clone()),
             );
             let right_pane = FilePane::new(
                 initial_path,
                 cfg_snap.show_hidden,
                 cfg_snap.dirs_first,
+                cfg_snap.focus_previous,
                 cfg_snap.view_mode,
+                pane_prefs,
+                false,
                 make_pane_cbs(false, active_is_left.clone(), lp_slot.clone(), rp_slot.clone()),
             );
+            {
+                let mut st = left_pane.state.borrow_mut();
+                st.sort_field = def_sort_field;
+                st.sort_dir = def_sort_dir;
+            }
+            {
+                let mut st = right_pane.state.borrow_mut();
+                st.sort_field = def_sort_field;
+                st.sort_dir = def_sort_dir;
+            }
+            if def_sort_field != vfs::SortField::Name || def_sort_dir != vfs::SortDir::Asc {
+                left_pane.refresh(false);
+            }
             *lp_slot.borrow_mut() = Some(left_pane.clone());
             *rp_slot.borrow_mut() = Some(right_pane.clone());
 
@@ -888,6 +1569,27 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
                         s();
                     }
                 });
+                if i != active_i && cfg_ref.borrow().change_tab_on_drop {
+                    let drop_sw = gtk4::DropTarget::new(
+                        gdk4::FileList::static_type(),
+                        gdk4::DragAction::MOVE | gdk4::DragAction::COPY,
+                    );
+                    drop_sw.set_types(&[gdk4::FileList::static_type(), gio::File::static_type()]);
+                    let tid_sw = tid.clone();
+                    let idx_sw = idx_ref.clone();
+                    let stack_sw = stack_ref.clone();
+                    let sync_sw = sync_slot.clone();
+                    drop_sw.connect_enter(move |_, _, _| {
+                        *idx_sw.borrow_mut() = i;
+                        stack_sw.set_visible_child_name(&tid_sw);
+                        if let Some(s) = sync_sw.borrow().as_ref() {
+                            s();
+                        }
+                        gdk4::DragAction::MOVE
+                    });
+                    drop_sw.connect_drop(|_, _, _, _| false);
+                    btn.add_controller(drop_sw);
+                }
                 pill.append(&btn);
 
                 if list.len() > 1 {
@@ -947,12 +1649,41 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
     *rebuild_tabs_slot.borrow_mut() = Some(rebuild_tabs_ui.clone());
 
     let sidebar_callbacks = SidebarCallbacks {
+        on_open_home: {
+            let ap = active_pane_fn.clone();
+            let sync = sync_window_summary.clone();
+            Rc::new(move || {
+                ap().open_home();
+                sync();
+            })
+        },
         on_navigate: {
             let ap = active_pane_fn.clone();
             let sync = sync_window_summary.clone();
             Rc::new(move |path| {
                 ap().navigate_to(path);
                 sync();
+            })
+        },
+        on_open_bookmark: {
+            let ap = active_pane_fn.clone();
+            let sync = sync_window_summary.clone();
+            let ct = create_tab_at.clone();
+            let cfg_bm = app_cfg.clone();
+            let app_bm = app.clone();
+            let sh_bm = shared.clone();
+            Rc::new(move |path| {
+                let method = cfg_bm.borrow().bm_open_method;
+                match method {
+                    FmOpenMethod::NewTab => ct(path),
+                    FmOpenMethod::NewWindow => {
+                        build_main_window_with_state(&app_bm, &sh_bm, vec![path]);
+                    }
+                    FmOpenMethod::CurrentTab | FmOpenMethod::LastActiveWindow => {
+                        ap().navigate_to(path);
+                        sync();
+                    }
+                }
             })
         },
         on_open_trash: {
@@ -966,16 +1697,42 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
         on_drop_files: do_drop_files.clone(),
         on_devices_updated: {
             let cd = cached_devices.clone();
+            let tabs_du = tabs.clone();
             Rc::new(move |devs| {
                 *cd.borrow_mut() = devs;
+                for (_, tab) in tabs_du.borrow().iter() {
+                    tab.left.refresh_home();
+                    tab.right.refresh_home();
+                }
+            })
+        },
+        on_user_toggle_compact: {
+            let user_cmp = sidebar_user_compact.clone();
+            let lp_slot_c = left_paned_slot.clone();
+            let snap_c = snapping_sidebar.clone();
+            let cfg_c = app_cfg.clone();
+            Rc::new(move |compact| {
+                user_cmp.set(Some(compact));
+                if let Some(lp) = lp_slot_c.borrow().as_ref() {
+                    let target = if compact {
+                        50
+                    } else {
+                        cfg_c.borrow().splitter_pos.max(180)
+                    };
+                    snap_c.set(true);
+                    lp.set_position(target);
+                    snap_c.set(false);
+                }
             })
         },
         on_status: set_status.clone(),
         on_error: show_error.clone(),
     };
     let sidebar = Sidebar::new(app_cfg.borrow().side_pane_mode, sidebar_callbacks.clone());
-    sidebar.root.set_width_request(150);
+    sidebar.set_show_trash_count(app_cfg.borrow().show_trash_count_in_sidebar);
+    sidebar.populate_places(&sidebar_callbacks);
     sidebar.root.set_visible(app_cfg.borrow().show_side_pane);
+    *sidebar_slot.borrow_mut() = Some((sidebar.clone(), sidebar_callbacks.clone()));
 
     let info_panel = Rc::new(InfoPanel::new({
         let slot = info_panel_slot.clone();
@@ -1010,12 +1767,21 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
             })
         },
     ));
+    {
+        let (fg, bg) = shared.terminal_colors(None);
+        terminal.apply_theme(fg.as_ref(), bg.as_ref());
+    }
+    terminal.root.set_height_request(app_cfg.borrow().terminal_height_px);
     terminal.root.set_visible(false);
     *term_slot.borrow_mut() = Some(terminal.clone());
 
-    // Create initial tab(s)
+    // Create initial tab(s): launch into Favorites Home if enabled and no CLI paths are passed
     if initial_paths.is_empty() {
         create_tab_at(default_home.clone());
+        if app_cfg.borrow().start_on_home {
+            active_pane_fn().open_home();
+        }
+        sync_window_summary();
     } else {
         for p in initial_paths {
             create_tab_at(p);
@@ -1039,6 +1805,38 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
     left_paned.set_end_child(Some(&center_paned));
     left_paned.set_resize_start_child(false);
     left_paned.set_resize_end_child(true);
+    if app_cfg.borrow().sidebar_compact_default {
+        sidebar_user_compact.set(Some(true));
+        sidebar.set_compact(true);
+        snapping_sidebar.set(true);
+        left_paned.set_position(50);
+        snapping_sidebar.set(false);
+    }
+    *left_paned_slot.borrow_mut() = Some(left_paned.clone());
+
+    // Dragging sidebar splitter narrow auto-collapses to icons; dragging wider expands
+    {
+        let sb_w = Rc::downgrade(&sidebar);
+        let user_cmp = sidebar_user_compact.clone();
+        let snap_flag = snapping_sidebar.clone();
+        left_paned.connect_position_notify(move |p| {
+            if snap_flag.get() {
+                return;
+            }
+            let Some(sb) = sb_w.upgrade() else { return };
+            if !sb.root.is_visible() {
+                return;
+            }
+            let pos = p.position();
+            if pos < 110 && !sb.is_compact() {
+                user_cmp.set(Some(true));
+                sb.set_compact(true);
+            } else if pos >= 155 && sb.is_compact() {
+                user_cmp.set(Some(false));
+                sb.set_compact(false);
+            }
+        });
+    }
 
     let outer_paned = Paned::new(Orientation::Horizontal);
     outer_paned.set_vexpand(true);
@@ -1177,6 +1975,94 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
         })
     };
 
+    let do_save_folder_props: Rc<dyn Fn()> = {
+        let ap = active_pane_fn.clone();
+        let st = set_status.clone();
+        let er = show_error.clone();
+        Rc::new(move || {
+            let (dir, is_home, view_mode, show_hidden, sort_field, sort_dir) = {
+                let p = ap();
+                let s = p.state.borrow();
+                (
+                    s.path.clone(),
+                    s.is_home,
+                    s.view_mode,
+                    s.show_hidden,
+                    s.sort_field,
+                    s.sort_dir,
+                )
+            };
+            if is_home {
+                st("Navigate to a folder to save its view properties".into());
+                return;
+            }
+            match FmAppConfig::save_config_for_path(
+                &dir,
+                view_mode,
+                show_hidden,
+                sort_field_to_conf(sort_field),
+                sort_dir_to_conf(sort_dir),
+            ) {
+                Ok(()) => st(format!(
+                    "Saved view properties to {}",
+                    dir.join(".directory").display()
+                )),
+                Err(e) => er("Save Folder Properties Failed".into(), e.to_string()),
+            }
+        })
+    };
+
+    let do_search: Rc<dyn Fn()> = {
+        let win = window.clone();
+        let ap = active_pane_fn.clone();
+        let cfg = app_cfg.clone();
+        let home = default_home.clone();
+        let ct = create_tab_at.clone();
+        let sync = sync_window_summary.clone();
+        let er = show_error.clone();
+        Rc::new(move || {
+            let (root_dir, show_hidden) = {
+                let p = ap();
+                let s = p.state.borrow();
+                let dir = if s.is_home {
+                    home.clone()
+                } else {
+                    s.path.clone()
+                };
+                (dir, s.show_hidden)
+            };
+            let (use_si, date_fmt) = {
+                let c = cfg.borrow();
+                (c.si_unit, c.date_format)
+            };
+            let er_open = er.clone();
+            let ap_rev = ap.clone();
+            let sync_rev = sync.clone();
+            let ct_tab = ct.clone();
+            search_dialog::show_search_dialog(
+                &win,
+                root_dir,
+                show_hidden,
+                use_si,
+                date_fmt,
+                SearchDialogCallbacks {
+                    on_open_file: Rc::new(move |path| {
+                        if let Err(e) = std::process::Command::new("xdg-open").arg(&path).spawn() {
+                            er_open("Open Failed".into(), e.to_string());
+                        }
+                    }),
+                    on_reveal: Rc::new(move |path| {
+                        ap_rev().reveal_path(&path);
+                        sync_rev();
+                    }),
+                    on_open_parent_new_tab: Rc::new(move |dir| {
+                        ct_tab(dir);
+                    }),
+                },
+            );
+        })
+    };
+
     let do_toggle_split: Rc<dyn Fn()> = {
         let at = active_tab_fn.clone();
         let rb = refresh_active.clone();
@@ -1197,10 +2083,33 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
         })
     };
 
+    let do_toggle_sidebar_compact: Rc<dyn Fn()> = {
+        let sb = sidebar.clone();
+        let user_cmp = sidebar_user_compact.clone();
+        let lp = left_paned.clone();
+        let snap = snapping_sidebar.clone();
+        let cfg = app_cfg.clone();
+        Rc::new(move || {
+            let next = !sb.is_compact();
+            user_cmp.set(Some(next));
+            sb.set_compact(next);
+            let target = if next {
+                50
+            } else {
+                cfg.borrow().splitter_pos.max(180)
+            };
+            snap.set(true);
+            lp.set_position(target);
+            snap.set(false);
+        })
+    };
+
     let do_toggle_info: Rc<dyn Fn()> = {
         let ip = info_panel.root.clone();
         let cfg = app_cfg.clone();
+        let auto_h = info_auto_hidden.clone();
         Rc::new(move || {
+            auto_h.set(false);
             let next = !ip.is_visible();
             ip.set_visible(next);
             cfg.borrow_mut().show_info_panel = next;
@@ -1228,6 +2137,15 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
             sb.set_visible(next);
             cfg.borrow_mut().show_statusbar = next;
             let _ = cfg.borrow().save_profile();
+        })
+    };
+
+    let do_go_favorites: Rc<dyn Fn()> = {
+        let ap = active_pane_fn.clone();
+        let sync = sync_window_summary.clone();
+        Rc::new(move || {
+            ap().open_home();
+            sync();
         })
     };
 
@@ -1274,31 +2192,48 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
 
     let do_preferences: Rc<dyn Fn()> = {
         let win = window.clone();
-        let cfg = app_cfg.clone();
-        let gtk = gtk_cfg.clone();
-        let sys_dark = system_dark.clone();
-        let prov = provider.clone();
+        let sh = shared.clone();
         let tabs_ref = tabs.clone();
         let ap_fn = active_pane_fn.clone();
         let sb_root = sidebar.root.clone();
+        let sb_obj_pref = sidebar.clone();
+        let sb_cbs_outer = sidebar_callbacks.clone();
+        let snap_outer = snapping_sidebar.clone();
         let ip_root = info_panel.root.clone();
         let stat_bar = status_bar.clone();
+        let toolbar_outer = toolbar.clone();
         let lpaned = left_paned.clone();
+        let term_ref = terminal.clone();
+        let tb_bc_pref = toolbar_breadcrumb.clone();
+        let rb_tabs_pref = rebuild_tabs_ui.clone();
         let rb = refresh_active.clone();
         let st = set_status.clone();
         Rc::new(move || {
-            let c_snap = cfg.borrow().clone();
-            let g_snap = gtk.borrow().clone();
+            let c_snap = sh.app_cfg.borrow().clone();
+            let g_snap = sh.gtk_cfg.borrow().clone();
+            let prev_raw_ini = g_snap.raw_ini.clone();
             let cur_path = ap_fn().state.borrow().path.to_string_lossy().to_string();
-            let c_ref = cfg.clone();
-            let g_ref = gtk.clone();
-            let sd = sys_dark.clone();
-            let pv = prov.clone();
+            let sh_preview = sh.clone();
+            let term_preview = term_ref.clone();
+            let on_preview_alpha: Rc<dyn Fn(f64)> = Rc::new(move |alpha| {
+                sh_preview.apply_current_theme(Some(alpha));
+                let (fg, bg) = sh_preview.terminal_colors(Some(alpha));
+                term_preview.apply_theme(fg.as_ref(), bg.as_ref());
+            });
+
+            let sh_apply = sh.clone();
             let tabs2 = tabs_ref.clone();
             let sb2 = sb_root.clone();
+            let sb_pref = sb_obj_pref.clone();
+            let sb_cbs2 = sb_cbs_outer.clone();
+            let snap_pref = snap_outer.clone();
             let ip2 = ip_root.clone();
             let stat2 = stat_bar.clone();
+            let toolbar2 = toolbar_outer.clone();
             let lpaned2 = lpaned.clone();
+            let term_apply = term_ref.clone();
+            let tb_bc2 = tb_bc_pref.clone();
+            let rb_tabs2 = rb_tabs_pref.clone();
             let rb2 = rb.clone();
             let st2 = st.clone();
             dialogs::show_preferences_dialog(
@@ -1306,34 +2241,64 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
                 c_snap,
                 g_snap,
                 cur_path,
+                on_preview_alpha,
                 Rc::new(move |new_cfg, new_gtk| {
-                    let alpha = new_cfg.bg_alpha;
                     let dirs_first = new_cfg.dirs_first;
                     let show_hidden = new_cfg.show_hidden;
+                    let focus_previous = new_cfg.focus_previous;
+                    let force_entry = !new_cfg.pathbar_mode_buttons;
+                    let pane_prefs = PanePrefs::from(&new_cfg);
                     sb2.set_visible(new_cfg.show_side_pane);
+                    sb_pref.set_show_trash_count(new_cfg.show_trash_count_in_sidebar);
+                    sb_pref.populate_places(&sb_cbs2);
                     ip2.set_visible(new_cfg.show_info_panel);
+                    toolbar2.set_visible(new_cfg.tb.visible);
                     stat2.set_visible(new_cfg.show_statusbar);
-                    lpaned2.set_position(new_cfg.splitter_pos);
+                    term_apply.root.set_height_request(new_cfg.terminal_height_px);
+                    if !sb_pref.is_compact() {
+                        snap_pref.set(true);
+                        lpaned2.set_position(new_cfg.splitter_pos);
+                        snap_pref.set(false);
+                    }
+                    tb_bc2.set_force_entry(force_entry);
 
-                    *c_ref.borrow_mut() = new_cfg;
-                    let _ = c_ref.borrow().save_profile();
+                    *sh_apply.app_cfg.borrow_mut() = new_cfg;
+                    let _ = sh_apply.app_cfg.borrow().save_profile();
+                    let ini_changed = new_gtk.raw_ini != prev_raw_ini;
+                    *sh_apply.gtk_cfg.borrow_mut() = new_gtk;
+                    if ini_changed {
+                        let _ = sh_apply.gtk_cfg.borrow().save_to_file();
+                    }
 
-                    *g_ref.borrow_mut() = new_gtk;
-
-                    let theme_mode = c_ref.borrow().theme_mode;
-                    let is_dark = g_ref
-                        .borrow()
-                        .resolve_is_dark(theme_mode, *sd.borrow());
-                    theme::apply_theme(&pv, &g_ref.borrow(), theme_mode, is_dark, alpha);
+                    sh_apply.apply_current_theme(None);
+                    let (fg, bg) = sh_apply.terminal_colors(None);
+                    term_apply.apply_theme(fg.as_ref(), bg.as_ref());
 
                     for (_, tab) in tabs2.borrow().iter() {
-                        tab.left.state.borrow_mut().dirs_first = dirs_first;
-                        tab.right.state.borrow_mut().dirs_first = dirs_first;
-                        tab.left.state.borrow_mut().show_hidden = show_hidden;
-                        tab.right.state.borrow_mut().show_hidden = show_hidden;
+                        {
+                            let mut st = tab.left.state.borrow_mut();
+                            st.dirs_first = dirs_first;
+                            st.show_hidden = show_hidden;
+                            st.focus_previous = focus_previous;
+                        }
+                        {
+                            let mut st = tab.right.state.borrow_mut();
+                            st.dirs_first = dirs_first;
+                            st.show_hidden = show_hidden;
+                            st.focus_previous = focus_previous;
+                        }
+                        tab.left.apply_prefs(pane_prefs);
+                        tab.right.apply_prefs(pane_prefs);
+                        tab.left.set_breadcrumb_force_entry(force_entry);
+                        tab.right.set_breadcrumb_force_entry(force_entry);
                     }
+                    rb_tabs2();
                     rb2();
-                    st2("Saved preferences".into());
+                    st2(if ini_changed {
+                        "Saved preferences & GTK settings.ini".into()
+                    } else {
+                        "Saved preferences".into()
+                    });
                 }),
             );
         })
@@ -1402,6 +2367,10 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
     }
     {
         let ap = active_pane_fn.clone();
+        register_action("select-all", Rc::new(move || ap().select_all()));
+    }
+    {
+        let ap = active_pane_fn.clone();
         register_action("rename", Rc::new(move || ap().rename_selected()));
     }
     {
@@ -1423,7 +2392,28 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
         let sv = do_set_view.clone();
         register_action("view-details", Rc::new(move || sv(ViewMode::Details)));
     }
+    {
+        let ap = active_pane_fn.clone();
+        register_action("sort-name", Rc::new(move || ap().set_sort(vfs::SortField::Name)));
+    }
+    {
+        let ap = active_pane_fn.clone();
+        register_action("sort-size", Rc::new(move || ap().set_sort(vfs::SortField::Size)));
+    }
+    {
+        let ap = active_pane_fn.clone();
+        register_action("sort-modified", Rc::new(move || ap().set_sort(vfs::SortField::Modified)));
+    }
+    {
+        let ap = active_pane_fn.clone();
+        register_action("sort-type", Rc::new(move || ap().set_sort(vfs::SortField::Type)));
+    }
+    {
+        let ap = active_pane_fn.clone();
+        register_action("sort-reverse", Rc::new(move || ap().reverse_sort()));
+    }
     register_action("toggle-sidebar", do_toggle_sidebar.clone());
+    register_action("toggle-sidebar-compact", do_toggle_sidebar_compact.clone());
     register_action("toggle-split", do_toggle_split.clone());
     register_action("toggle-info", do_toggle_info.clone());
     register_action("toggle-statusbar", do_toggle_statusbar.clone());
@@ -1431,6 +2421,8 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
         let ap = active_pane_fn.clone();
         register_action("toggle-filter", Rc::new(move || ap().toggle_filter()));
     }
+    register_action("save-folder-props", do_save_folder_props.clone());
+    register_action("search", do_search.clone());
     {
         let ap = active_pane_fn.clone();
         let sb = sidebar.clone();
@@ -1439,7 +2431,15 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
         register_action(
             "add-bookmark",
             Rc::new(move || {
-                let cur = ap().state.borrow().path.clone();
+                let (cur, is_home) = {
+                    let p = ap();
+                    let s = p.state.borrow();
+                    (s.path.clone(), s.is_home)
+                };
+                if is_home {
+                    st("Navigate to a folder to bookmark it".into());
+                    return;
+                }
                 match bookmarks::add_bookmark(&cur) {
                     Ok(true) => {
                         sb.populate_places(&cbs);
@@ -1466,6 +2466,7 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
         let s = sync_window_summary.clone();
         register_action("go-up", Rc::new(move || { ap().go_up(); s(); }));
     }
+    register_action("go-favorites", do_go_favorites.clone());
     register_action("go-home", do_go_home.clone());
     register_action("connect-server", do_connect_server.clone());
     register_action("toggle-terminal", do_toggle_terminal.clone());
@@ -1474,6 +2475,7 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
         let cbs = sidebar_callbacks.clone();
         let st = set_status.clone();
         let cd = cached_devices.clone();
+        let tabs_rd = tabs.clone();
         register_action(
             "refresh-devices",
             Rc::new(move || {
@@ -1481,11 +2483,16 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
                 let cbs2 = cbs.clone();
                 let st2 = st.clone();
                 let cd2 = cd.clone();
+                let tabs2 = tabs_rd.clone();
                 st("Refreshing devices…".into());
                 kdeconnect::list_devices_async(move |devs| {
                     let n = devs.len();
                     *cd2.borrow_mut() = devs.clone();
                     sb2.populate_kde_devices(devs, &cbs2);
+                    for (_, tab) in tabs2.borrow().iter() {
+                        tab.left.refresh_home();
+                        tab.right.refresh_home();
+                    }
                     st2(format!("Found {} paired device(s)", n));
                 });
             }),
@@ -1522,6 +2529,10 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
         up_btn.connect_clicked(move |_| { ap().go_up(); s(); });
     }
     {
+        let f = do_go_favorites.clone();
+        home_btn.connect_clicked(move |_| f());
+    }
+    {
         let rb = refresh_active.clone();
         refresh_btn.connect_clicked(move |_| rb());
     }
@@ -1536,6 +2547,10 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
                 sv(mode);
             }
         });
+    }
+    {
+        let f = do_search.clone();
+        search_btn.connect_clicked(move |_| f());
     }
     {
         let f = do_toggle_split.clone();
@@ -1556,6 +2571,7 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
         let ap = active_pane_fn.clone();
         let at_loc = active_tab_fn.clone();
         let tb_bc = toolbar_breadcrumb.clone();
+        let srch = do_search.clone();
         let ts = do_toggle_split.clone();
         let tt = do_toggle_terminal.clone();
         let tsb = do_toggle_sidebar.clone();
@@ -1574,10 +2590,12 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
         let sb_cbs = sidebar_callbacks.clone();
         let sync = sync_window_summary.clone();
         let win_q = window.clone();
+        let win_focus = window.clone();
 
         global_keys.connect_key_pressed(move |_, key, _, mods| {
             let ctrl = mods.contains(gdk4::ModifierType::CONTROL_MASK);
             let alt = mods.contains(gdk4::ModifierType::ALT_MASK);
+            let typing = is_text_input_focused(&win_focus);
             match key {
                 gdk4::Key::F3 => {
                     ts();
@@ -1632,7 +2650,7 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
                     gh();
                     return glib::Propagation::Stop;
                 }
-                gdk4::Key::BackSpace if !ctrl && !alt => {
+                gdk4::Key::BackSpace if !ctrl && !alt && !typing => {
                     ap().go_up();
                     sync();
                     return glib::Propagation::Stop;
@@ -1670,7 +2688,15 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
                     return glib::Propagation::Stop;
                 }
                 gdk4::Key::d | gdk4::Key::D if ctrl => {
-                    let cur = ap().state.borrow().path.clone();
+                    let (cur, is_home) = {
+                        let p = ap();
+                        let s = p.state.borrow();
+                        (s.path.clone(), s.is_home)
+                    };
+                    if is_home {
+                        st("Navigate to a folder to bookmark it".into());
+                        return glib::Propagation::Stop;
+                    }
                     match bookmarks::add_bookmark(&cur) {
                         Ok(true) => {
                             sb_obj.populate_places(&sb_cbs);
@@ -1687,6 +2713,10 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
                 }
                 gdk4::Key::h | gdk4::Key::H if ctrl => {
                     th();
+                    return glib::Propagation::Stop;
+                }
+                gdk4::Key::f | gdk4::Key::F if ctrl => {
+                    srch();
                     return glib::Propagation::Stop;
                 }
                 gdk4::Key::i | gdk4::Key::I if ctrl => {
@@ -1709,7 +2739,7 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
                     sv(ViewMode::Details);
                     return glib::Propagation::Stop;
                 }
-                gdk4::Key::z | gdk4::Key::Z if ctrl => {
+                gdk4::Key::z | gdk4::Key::Z if ctrl && !typing => {
                     let shift = mods.contains(gdk4::ModifierType::SHIFT_MASK);
                     let res = if shift {
                         h.borrow_mut().redo()
@@ -1726,27 +2756,31 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
                     }
                     return glib::Propagation::Stop;
                 }
-                gdk4::Key::F2 if !ctrl && !alt => {
+                gdk4::Key::a | gdk4::Key::A if ctrl && !typing => {
+                    ap().select_all();
+                    return glib::Propagation::Stop;
+                }
+                gdk4::Key::F2 if !ctrl && !alt && !typing => {
                     ap().rename_selected();
                     return glib::Propagation::Stop;
                 }
-                gdk4::Key::Delete if !ctrl && !alt => {
+                gdk4::Key::Delete if !ctrl && !alt && !typing => {
                     ap().trash_selected();
                     return glib::Propagation::Stop;
                 }
-                gdk4::Key::c | gdk4::Key::C if ctrl => {
+                gdk4::Key::c | gdk4::Key::C if ctrl && !typing => {
                     ap().copy_selected();
                     return glib::Propagation::Stop;
                 }
-                gdk4::Key::x | gdk4::Key::X if ctrl => {
+                gdk4::Key::x | gdk4::Key::X if ctrl && !typing => {
                     ap().cut_selected();
                     return glib::Propagation::Stop;
                 }
-                gdk4::Key::v | gdk4::Key::V if ctrl => {
+                gdk4::Key::v | gdk4::Key::V if ctrl && !typing => {
                     ap().paste_here();
                     return glib::Propagation::Stop;
                 }
-                gdk4::Key::slash if !ctrl && !alt => {
+                gdk4::Key::slash if !ctrl && !alt && !typing => {
                     ap().toggle_filter();
                     return glib::Propagation::Stop;
                 }
@@ -1782,10 +2816,249 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
     }
     window.add_controller(mouse_nav);
 
+    // Live gio::VolumeMonitor watcher respecting Volume Management preferences
+    let vol_monitor = gio::VolumeMonitor::get();
+    let vm_ready = Rc::new(std::cell::Cell::new(false));
+    {
+        let flag = vm_ready.clone();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(1200), move || {
+            flag.set(true);
+        });
+    }
+    let vm_ids: Rc<RefCell<Vec<glib::SignalHandlerId>>> = Rc::new(RefCell::new(Vec::new()));
+    {
+        let sb_w = Rc::downgrade(&sidebar);
+        let cbs_vm = sidebar_callbacks.clone();
+        let cfg_vm = app_cfg.clone();
+        let ct_vm = create_tab_at.clone();
+        let ap_vm = active_pane_fn.clone();
+        let term_vm = terminal.clone();
+        let sync_vm = sync_window_summary.clone();
+        let win_vm = window.clone();
+        let st_vm = set_status.clone();
+        let ready_vm = vm_ready.clone();
+        let tabs_vm_add = tabs.clone();
+        let id = vol_monitor.connect_mount_added(move |_, mount| {
+            if let Some(sb) = sb_w.upgrade() {
+                sb.populate_places(&cbs_vm);
+            }
+            for (_, tab) in tabs_vm_add.borrow().iter() {
+                tab.left.refresh_home();
+                tab.right.refresh_home();
+            }
+            if !ready_vm.get() {
+                return;
+            }
+            let name = mount.name().to_string();
+            let Some(path) = mount.root().path() else { return };
+            let (open_tab, autorun) = {
+                let c = cfg_vm.borrow();
+                (c.media_in_new_tab, c.autorun)
+            };
+            if open_tab {
+                ct_vm(path.clone());
+                st_vm(format!("Opened mounted volume {}", name));
+            } else if autorun {
+                let p_act = path.clone();
+                let n_act = name.clone();
+                let ct_a = ct_vm.clone();
+                let ap_a = ap_vm.clone();
+                let term_a = term_vm.clone();
+                let sync_a = sync_vm.clone();
+                let st_a = st_vm.clone();
+                dialogs::show_autorun_dialog(
+                    &win_vm,
+                    &name,
+                    &path.to_string_lossy(),
+                    Rc::new(move |choice| match choice {
+                        dialogs::AutorunAction::CurrentTab => {
+                            ap_a().navigate_to(p_act.clone());
+                            sync_a();
+                            st_a(format!("Opened {}", n_act));
+                        }
+                        dialogs::AutorunAction::NewTab => {
+                            ct_a(p_act.clone());
+                            st_a(format!("Opened {} in new tab", n_act));
+                        }
+                        dialogs::AutorunAction::OpenTerminal => {
+                            term_a.set_cwd(&p_act);
+                            term_a.root.set_visible(true);
+                            #[cfg(not(feature = "vte-terminal"))]
+                            term_a.focus_input();
+                            st_a(format!("Opened terminal in {}", n_act));
+                        }
+                        dialogs::AutorunAction::Ignore => {
+                            st_a(format!("Mounted {}", n_act));
+                        }
+                    }),
+                );
+            }
+        });
+        vm_ids.borrow_mut().push(id);
+    }
+    {
+        let sb_w = Rc::downgrade(&sidebar);
+        let cbs_vm = sidebar_callbacks.clone();
+        let cfg_vm = app_cfg.clone();
+        let tabs_vm = tabs.clone();
+        let home_vm = default_home.clone();
+        let st_vm = set_status.clone();
+        let id = vol_monitor.connect_mount_removed(move |_, mount| {
+            if let Some(sb) = sb_w.upgrade() {
+                sb.populate_places(&cbs_vm);
+            }
+            for (_, tab) in tabs_vm.borrow().iter() {
+                tab.left.refresh_home();
+                tab.right.refresh_home();
+            }
+            if cfg_vm.borrow().close_on_unmount {
+                if let Some(mp) = mount.root().path() {
+                    let mut left_mount = false;
+                    for (_, tab) in tabs_vm.borrow().iter() {
+                        if tab.left.state.borrow().path.starts_with(&mp) {
+                            tab.left.navigate_to(home_vm.clone());
+                            left_mount = true;
+                        }
+                        if tab.right.state.borrow().path.starts_with(&mp) {
+                            tab.right.navigate_to(home_vm.clone());
+                            left_mount = true;
+                        }
+                    }
+                    if left_mount {
+                        st_vm(format!("Volume {} unmounted — returned Home", mount.name()));
+                    }
+                }
+            }
+        });
+        vm_ids.borrow_mut().push(id);
+    }
+    {
+        let cfg_vm = app_cfg.clone();
+        let sb_w = Rc::downgrade(&sidebar);
+        let cbs_vm = sidebar_callbacks.clone();
+        let st_vm = set_status.clone();
+        let id = vol_monitor.connect_volume_added(move |_, vol| {
+            if cfg_vm.borrow().mount_removable && vol.get_mount().is_none() && vol.can_mount() {
+                let name = vol.name().to_string();
+                let sb_w2 = sb_w.clone();
+                let cbs2 = cbs_vm.clone();
+                let st2 = st_vm.clone();
+                volume_manager::mount_volume(vol, move |res| {
+                    if res.is_ok() {
+                        if let Some(sb) = sb_w2.upgrade() {
+                            sb.populate_places(&cbs2);
+                        }
+                        st2(format!("Auto-mounted {}", name));
+                    }
+                });
+            }
+        });
+        vm_ids.borrow_mut().push(id);
+    }
+    if app_cfg.borrow().mount_on_startup {
+        let sb_w = Rc::downgrade(&sidebar);
+        let cbs_vm = sidebar_callbacks.clone();
+        let st_vm = set_status.clone();
+        glib::idle_add_local_once(move || {
+            volume_manager::mount_unmounted_volumes(move |name, _| {
+                if let Some(sb) = sb_w.upgrade() {
+                    sb.populate_places(&cbs_vm);
+                }
+                st_vm(format!("Mounted {}", name));
+            });
+        });
+    }
+
+    // Responsive auto-collapse: narrow windows shrink sidebar to icons & hide Info Panel
+    {
+        let last_state = std::cell::Cell::new((0i32, 0i32, 0i32));
+        let sb_w = Rc::downgrade(&sidebar);
+        let lp_w = left_paned.downgrade();
+        let ip_w = info_panel.root.downgrade();
+        let user_cmp = sidebar_user_compact.clone();
+        let snap_flag = snapping_sidebar.clone();
+        let auto_h = info_auto_hidden.clone();
+        let cfg_resp = app_cfg.clone();
+        window.add_tick_callback(move |w, _| {
+            let width = w.width();
+            let (side_thresh, info_thresh, show_info, split_pos) = {
+                let c = cfg_resp.borrow();
+                (
+                    c.sidebar_auto_collapse_width,
+                    c.info_auto_hide_width,
+                    c.show_info_panel,
+                    c.splitter_pos,
+                )
+            };
+            if width <= 0 || (width, side_thresh, info_thresh) == last_state.get() {
+                return glib::ControlFlow::Continue;
+            }
+            last_state.set((width, side_thresh, info_thresh));
+
+            if user_cmp.get().is_none() {
+                if let (Some(sb), Some(lp)) = (sb_w.upgrade(), lp_w.upgrade()) {
+                    if sb.root.is_visible() && side_thresh > 0 {
+                        if width < side_thresh && !sb.is_compact() {
+                            sb.set_compact(true);
+                            snap_flag.set(true);
+                            lp.set_position(50);
+                            snap_flag.set(false);
+                        } else if width >= side_thresh + 60 && sb.is_compact() {
+                            sb.set_compact(false);
+                            snap_flag.set(true);
+                            lp.set_position(split_pos.max(180));
+                            snap_flag.set(false);
+                        }
+                    }
+                }
+            }
+
+            if let Some(ip_root) = ip_w.upgrade() {
+                if info_thresh > 0 && width < info_thresh && ip_root.is_visible() {
+                    ip_root.set_visible(false);
+                    auto_h.set(true);
+                } else if (info_thresh == 0 || width >= info_thresh + 160)
+                    && auto_h.get()
+                    && show_info
+                {
+                    ip_root.set_visible(true);
+                    auto_h.set(false);
+                }
+            }
+
+            glib::ControlFlow::Continue
+        });
+    }
+
     {
         let cfg = app_cfg.clone();
         let lpaned = left_paned.clone();
+        let sb_for_close = sidebar.clone();
+        let vm_for_close = vol_monitor.clone();
+        let ids_for_close = vm_ids.clone();
+        let tabs_for_close = tabs.clone();
+        let force_close = Rc::new(std::cell::Cell::new(false));
         window.connect_close_request(move |w| {
+            let tab_count = tabs_for_close.borrow().len();
+            if !force_close.get() && tab_count > 1 && cfg.borrow().confirm_close_multi_tabs {
+                let w_ok = w.clone();
+                let fc = force_close.clone();
+                dialogs::show_confirm_dialog(
+                    w,
+                    "Close Window",
+                    &format!("This window has {} open tabs. Close all tabs?", tab_count),
+                    "Close Window",
+                    false,
+                    Rc::new(move || {
+                        fc.set(true);
+                        w_ok.close();
+                    }),
+                );
+                return glib::Propagation::Stop;
+            }
+            for id in ids_for_close.borrow_mut().drain(..) {
+                vm_for_close.disconnect(id);
+            }
             let mut c = cfg.borrow_mut();
             let (width, height) = (w.width(), w.height());
             if width >= 400 && height >= 300 {
@@ -1793,7 +3066,7 @@ pub fn build_main_window_with_paths(app: &Application, initial_paths: Vec<PathBu
                 c.win_height = height;
             }
             let pos = lpaned.position();
-            if (140..=480).contains(&pos) {
+            if !sb_for_close.is_compact() && (140..=480).contains(&pos) {
                 c.splitter_pos = pos;
             }
             let _ = c.save_profile();

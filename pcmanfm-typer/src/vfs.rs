@@ -264,24 +264,48 @@ pub fn compress_entry(src: &Path, use_zip: bool) -> Result<PathBuf> {
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .ok_or_else(|| TypeRError::InvalidName(src.to_string_lossy().to_string()))?;
+    compress_entries(&[src.to_path_buf()], parent, &name, use_zip)
+}
 
+pub fn compress_entries(
+    sources: &[PathBuf],
+    base_dir: &Path,
+    archive_stem_name: &str,
+    use_zip: bool,
+) -> Result<PathBuf> {
+    if sources.is_empty() {
+        return Err(TypeRError::InvalidName("No items selected".into()));
+    }
+    let clean_stem = if archive_stem_name.trim().is_empty() {
+        "archive"
+    } else {
+        archive_stem_name.trim()
+    };
     let ext = if use_zip { ".zip" } else { ".tar.gz" };
-    let target = unique_path(parent, &format!("{}{}", name, ext));
+    let target = unique_path(base_dir, &format!("{}{}", clean_stem, ext));
 
     let status = if use_zip {
-        std::process::Command::new("zip")
-            .args(["-r", "-q"])
-            .arg(&target)
-            .arg(&name)
-            .current_dir(parent)
-            .status()
+        let mut cmd = std::process::Command::new("zip");
+        cmd.args(["-r", "-q"]).arg(&target).current_dir(base_dir);
+        for src in sources {
+            if let Ok(rel) = src.strip_prefix(base_dir) {
+                cmd.arg(rel);
+            } else {
+                cmd.arg(src);
+            }
+        }
+        cmd.status()
     } else {
-        std::process::Command::new("tar")
-            .args(["-czf"])
-            .arg(&target)
-            .arg(&name)
-            .current_dir(parent)
-            .status()
+        let mut cmd = std::process::Command::new("tar");
+        cmd.arg("-czf").arg(&target).current_dir(base_dir);
+        for src in sources {
+            if let Ok(rel) = src.strip_prefix(base_dir) {
+                cmd.arg(rel);
+            } else if let (Some(parent), Some(fname)) = (src.parent(), src.file_name()) {
+                cmd.arg("-C").arg(parent).arg(fname);
+            }
+        }
+        cmd.status()
     }
     .map_err(|e| TypeRError::io(&target, e))?;
 
@@ -294,6 +318,7 @@ pub fn compress_entry(src: &Path, use_zip: bool) -> Result<PathBuf> {
     Ok(target)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn list_dir(
     dir: &Path,
     show_hidden: bool,
@@ -301,6 +326,8 @@ pub fn list_dir(
     sort_field: SortField,
     sort_dir: SortDir,
     dirs_first: bool,
+    natural_sort: bool,
+    case_sensitive_sort: bool,
 ) -> Result<Vec<FileEntry>> {
     if !dir.exists() {
         return Err(TypeRError::NotFound(dir.to_path_buf()));
@@ -324,8 +351,78 @@ pub fn list_dir(
         out.push(entry);
     }
 
-    sort_entries(&mut out, sort_field, sort_dir, dirs_first);
+    sort_entries(
+        &mut out,
+        sort_field,
+        sort_dir,
+        dirs_first,
+        natural_sort,
+        case_sensitive_sort,
+    );
     Ok(out)
+}
+
+pub fn cmp_names(a: &str, b: &str, natural: bool, case_sensitive: bool) -> std::cmp::Ordering {
+    if !natural {
+        return if case_sensitive {
+            a.cmp(b)
+        } else {
+            a.to_lowercase().cmp(&b.to_lowercase())
+        };
+    }
+
+    let mut ia = a.chars().peekable();
+    let mut ib = b.chars().peekable();
+    loop {
+        match (ia.peek().copied(), ib.peek().copied()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(ca), Some(cb)) if ca.is_ascii_digit() && cb.is_ascii_digit() => {
+                let mut na = String::new();
+                while let Some(d) = ia.peek().copied() {
+                    if d.is_ascii_digit() {
+                        na.push(d);
+                        ia.next();
+                    } else {
+                        break;
+                    }
+                }
+                let mut nb = String::new();
+                while let Some(d) = ib.peek().copied() {
+                    if d.is_ascii_digit() {
+                        nb.push(d);
+                        ib.next();
+                    } else {
+                        break;
+                    }
+                }
+                let sa = na.trim_start_matches('0');
+                let sb = nb.trim_start_matches('0');
+                let num_ord = sa.len().cmp(&sb.len()).then_with(|| sa.cmp(sb));
+                if num_ord != std::cmp::Ordering::Equal {
+                    return num_ord;
+                }
+                // Tie-break leading-zero length (e.g. "01" vs "1")
+                let zero_ord = na.len().cmp(&nb.len());
+                if zero_ord != std::cmp::Ordering::Equal {
+                    return zero_ord;
+                }
+            }
+            (Some(ca), Some(cb)) => {
+                let ord = if case_sensitive {
+                    ca.cmp(&cb)
+                } else {
+                    ca.to_lowercase().cmp(cb.to_lowercase())
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+                ia.next();
+                ib.next();
+            }
+        }
+    }
 }
 
 pub fn sort_entries(
@@ -333,6 +430,8 @@ pub fn sort_entries(
     field: SortField,
     dir: SortDir,
     dirs_first: bool,
+    natural_sort: bool,
+    case_sensitive_sort: bool,
 ) {
     entries.sort_by(|a, b| {
         if dirs_first && a.is_dir != b.is_dir {
@@ -344,14 +443,20 @@ pub fn sort_entries(
         }
 
         let ord = match field {
-            SortField::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-            SortField::Size => a.size.cmp(&b.size),
-            SortField::Modified => a.modified_secs.cmp(&b.modified_secs),
+            SortField::Name => cmp_names(&a.name, &b.name, natural_sort, case_sensitive_sort),
+            SortField::Size => a
+                .size
+                .cmp(&b.size)
+                .then_with(|| cmp_names(&a.name, &b.name, natural_sort, case_sensitive_sort)),
+            SortField::Modified => a
+                .modified_secs
+                .cmp(&b.modified_secs)
+                .then_with(|| cmp_names(&a.name, &b.name, natural_sort, case_sensitive_sort)),
             SortField::Type => a
                 .mime_label
                 .to_lowercase()
                 .cmp(&b.mime_label.to_lowercase())
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+                .then_with(|| cmp_names(&a.name, &b.name, natural_sort, case_sensitive_sort)),
         };
 
         if dir == SortDir::Asc {
@@ -646,30 +751,59 @@ pub fn trash_count() -> usize {
 // ---------- Formatting ----------
 
 pub fn format_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    format_bytes_with(bytes, false)
+}
+
+pub fn format_bytes_with(bytes: u64, si: bool) -> String {
+    let units: [&str; 5] = if si {
+        ["B", "KB", "MB", "GB", "TB"]
+    } else {
+        ["B", "KiB", "MiB", "GiB", "TiB"]
+    };
+    let step = if si { 1000.0 } else { 1024.0 };
     if bytes == 0 {
         return "0 B".to_string();
     }
     let mut val = bytes as f64;
     let mut idx = 0usize;
-    while val >= 1024.0 && idx < UNITS.len() - 1 {
-        val /= 1024.0;
+    while val >= step && idx < units.len() - 1 {
+        val /= step;
         idx += 1;
     }
     if idx == 0 {
         format!("{} B", bytes)
     } else if val >= 100.0 {
-        format!("{:.0} {}", val, UNITS[idx])
+        format!("{:.0} {}", val, units[idx])
     } else {
-        format!("{:.1} {}", val, UNITS[idx])
+        format!("{:.1} {}", val, units[idx])
     }
 }
 
 pub fn format_date(secs: i64) -> String {
+    format_date_with(secs, false)
+}
+
+pub fn format_date_with(secs: i64, relative: bool) -> String {
     let dt: DateTime<Local> = DateTime::from(
         UNIX_EPOCH + std::time::Duration::from_secs(secs.max(0) as u64),
     );
-    dt.format("%Y-%m-%d %H:%M").to_string()
+    if !relative {
+        return dt.format("%Y-%m-%d %H:%M").to_string();
+    }
+    let now = Local::now();
+    let diff = now.signed_duration_since(dt);
+    let mins = diff.num_minutes();
+    if diff.num_seconds() >= 0 && mins < 1 {
+        "Just now".to_string()
+    } else if (1..60).contains(&mins) {
+        format!("{}m ago", mins)
+    } else if dt.date_naive() == now.date_naive() {
+        format!("Today {}", dt.format("%H:%M"))
+    } else if now.date_naive().pred_opt() == Some(dt.date_naive()) {
+        format!("Yesterday {}", dt.format("%H:%M"))
+    } else {
+        dt.format("%Y-%m-%d %H:%M").to_string()
+    }
 }
 
 pub fn format_permissions(mode: u32, is_dir: bool) -> String {

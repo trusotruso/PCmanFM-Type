@@ -92,3 +92,48 @@ pub fn add_bookmark(path: &Path) -> Result<bool> {
     fs::write(&file_path, existing).map_err(|e| TypeRError::io(&file_path, e))?;
     Ok(true)
 }
+
+/// Removes any `file://` entry matching `path` from `~/.config/gtk-3.0/bookmarks`.
+/// Returns `Ok(true)` when at least one entry was removed, `Ok(false)` otherwise.
+pub fn remove_bookmark(path: &Path) -> Result<bool> {
+    let Some(file_path) = bookmarks_file() else {
+        return Ok(false);
+    };
+    if !file_path.exists() {
+        return Ok(false);
+    }
+    let raw = fs::read_to_string(&file_path).map_err(|e| TypeRError::io(&file_path, e))?;
+    let mut kept = Vec::new();
+    let mut removed = false;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            kept.push(line);
+            continue;
+        }
+        let uri = trimmed.splitn(2, ' ').next().unwrap_or("");
+        if let Some(raw_path) = uri.strip_prefix("file://") {
+            let decoded = percent_decode_str(raw_path)
+                .decode_utf8_lossy()
+                .to_string();
+            if Path::new(&decoded) == path {
+                removed = true;
+                continue;
+            }
+        }
+        kept.push(line);
+    }
+
+    if !removed {
+        return Ok(false);
+    }
+
+    let mut out = kept.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    fs::write(&file_path, out).map_err(|e| TypeRError::io(&file_path, e))?;
+    Ok(true)
+}
+

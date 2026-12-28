@@ -84,7 +84,13 @@ impl FmTabPage {
 
     /// Upstream `fm_tab_page_get_title()`.
     pub fn title(&self, max_chars: usize) -> String {
-        let p: PathBuf = self.active_pane().state.borrow().path.clone();
+        let pane = self.active_pane();
+        let st = pane.state.borrow();
+        if st.is_home {
+            return "Home".to_string();
+        }
+        let p: PathBuf = st.path.clone();
+        drop(st);
         let raw = p
             .file_name()
             .map(|n| n.to_string_lossy().to_string())

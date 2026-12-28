@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -8,14 +8,16 @@ use gio::prelude::*;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Box as GtkBox, Button, DragSource, DropTarget, EventControllerKey, FlowBox,
-    FlowBoxChild, GestureClick, Image, Label, ListBox, ListBoxRow, Orientation, Overlay, Popover,
-    ScrolledWindow, SearchEntry, Separator, WidgetPaintable,
+    FlowBoxChild, GestureClick, GestureDrag, Image, Label, ListBox, ListBoxRow, Orientation,
+    Overlay, Popover, ScrolledWindow, SearchEntry, Separator, Stack, WidgetPaintable,
 };
 
-use crate::app_config::ViewMode;
+use crate::app_config::{DateFormat, PanePrefs, ViewMode};
 use crate::kdeconnect::{self, KdeDevice};
+use crate::recents;
 use crate::typeahead::TypeAheadState;
 use crate::ui::breadcrumb::BreadcrumbBar;
+use crate::ui::home_view::{HomeCallbacks, HomeView};
 use crate::ui::icons::icon_name_for;
 use crate::vfs::{self, FileEntry, SortDir, SortField};
 
@@ -24,14 +26,15 @@ pub struct PaneCallbacks {
     pub on_focus: Rc<dyn Fn()>,
     pub on_navigate: Rc<dyn Fn(PathBuf)>,
     pub on_open_new_tab: Rc<dyn Fn(PathBuf)>,
-    pub on_selection_changed: Rc<dyn Fn(Option<FileEntry>)>,
+    pub on_selection_changed: Rc<dyn Fn(Vec<FileEntry>)>,
     pub on_open_file: Rc<dyn Fn(PathBuf)>,
-    pub on_trash: Rc<dyn Fn(PathBuf)>,
-    pub on_restore: Rc<dyn Fn(PathBuf)>,
-    pub on_delete_perm: Rc<dyn Fn(PathBuf)>,
+    pub on_trash: Rc<dyn Fn(Vec<PathBuf>)>,
+    pub on_restore: Rc<dyn Fn(Vec<PathBuf>)>,
+    pub on_delete_perm: Rc<dyn Fn(Vec<PathBuf>)>,
     pub on_rename: Rc<dyn Fn(PathBuf)>,
-    pub on_copy: Rc<dyn Fn(PathBuf)>,
-    pub on_cut: Rc<dyn Fn(PathBuf)>,
+    pub on_bulk_rename: Rc<dyn Fn(Vec<PathBuf>)>,
+    pub on_copy: Rc<dyn Fn(Vec<PathBuf>)>,
+    pub on_cut: Rc<dyn Fn(Vec<PathBuf>)>,
     pub on_paste: Rc<dyn Fn(PathBuf)>,
     pub on_drop_files: Rc<dyn Fn(Vec<PathBuf>, PathBuf, bool)>,
     pub on_properties: Rc<dyn Fn(PathBuf)>,
@@ -39,9 +42,12 @@ pub struct PaneCallbacks {
     pub on_new_file: Rc<dyn Fn(PathBuf)>,
     pub on_open_terminal: Rc<dyn Fn(PathBuf)>,
     pub on_toggle_hidden: Rc<dyn Fn()>,
+    pub on_save_folder_props: Rc<dyn Fn(PathBuf, ViewMode, bool, SortField, SortDir)>,
+    pub on_archive_created: Rc<dyn Fn(PathBuf)>,
     pub on_status: Rc<dyn Fn(String)>,
     pub on_error: Rc<dyn Fn(String, String)>,
     pub get_devices: Rc<dyn Fn() -> Vec<KdeDevice>>,
+    pub on_devices_updated: Rc<dyn Fn(Vec<KdeDevice>)>,
 }
 
 #[derive(Clone)]
@@ -61,6 +67,7 @@ enum SelectionContainer {
 pub struct FilePaneState {
     pub path: PathBuf,
     pub is_trash: bool,
+    pub is_home: bool,
     pub history: Vec<PathBuf>,
     pub history_idx: usize,
     pub view_mode: ViewMode,
@@ -68,11 +75,15 @@ pub struct FilePaneState {
     pub sort_dir: SortDir,
     pub show_hidden: bool,
     pub dirs_first: bool,
+    pub focus_previous: bool,
+    pub prefs: PanePrefs,
     pub filter_text: String,
     pub expanded: HashSet<PathBuf>,
     pub selected_path: Option<PathBuf>,
+    pub selected_paths: Vec<PathBuf>,
     pub last_item_rclick: Option<Instant>,
     pub typeahead: TypeAheadState,
+    show_all_override: Option<PathBuf>,
     visible_rows: Vec<FlatRow>,
 }
 
@@ -80,6 +91,8 @@ pub struct FilePane {
     pub root: GtkBox,
     pub state: Rc<RefCell<FilePaneState>>,
     breadcrumb: BreadcrumbBar,
+    content_stack: Stack,
+    home_view: Rc<HomeView>,
     content_box: GtkBox,
     scroller: ScrolledWindow,
     filter_bar: GtkBox,
@@ -87,15 +100,25 @@ pub struct FilePane {
     jump_badge: Label,
     selection_container: Rc<RefCell<SelectionContainer>>,
     active_popover: Rc<RefCell<Option<Popover>>>,
+    rubberband_box: GtkBox,
+    rubberband_active: Rc<Cell<bool>>,
+    file_monitor: RefCell<Option<gio::FileMonitor>>,
+    monitored_path: RefCell<Option<PathBuf>>,
+    monitor_refresh_queued: Rc<Cell<bool>>,
+    self_weak: RefCell<std::rc::Weak<FilePane>>,
     callbacks: PaneCallbacks,
 }
 
 impl FilePane {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         initial_path: PathBuf,
         show_hidden: bool,
         dirs_first: bool,
+        focus_previous: bool,
         view_mode: ViewMode,
+        prefs: PanePrefs,
+        refresh_initial: bool,
         callbacks: PaneCallbacks,
     ) -> Rc<Self> {
         let root = GtkBox::new(Orientation::Vertical, 0);
@@ -107,6 +130,7 @@ impl FilePane {
         let state = Rc::new(RefCell::new(FilePaneState {
             path: initial_path.clone(),
             is_trash: false,
+            is_home: false,
             history: vec![initial_path],
             history_idx: 0,
             view_mode,
@@ -114,11 +138,15 @@ impl FilePane {
             sort_dir: SortDir::Asc,
             show_hidden,
             dirs_first,
+            focus_previous,
+            prefs,
             filter_text: String::new(),
             expanded: HashSet::new(),
             selected_path: None,
+            selected_paths: Vec::new(),
             last_item_rclick: None,
             typeahead: TypeAheadState::default(),
+            show_all_override: None,
             visible_rows: Vec::new(),
         }));
 
@@ -137,6 +165,15 @@ impl FilePane {
         scroller.set_child(Some(&content_box));
         overlay.set_child(Some(&scroller));
 
+        // Rubber-band drag selection rectangle overlay
+        let rubberband_box = GtkBox::new(Orientation::Vertical, 0);
+        rubberband_box.add_css_class("typer-rubberband");
+        rubberband_box.set_can_target(false);
+        rubberband_box.set_halign(Align::Start);
+        rubberband_box.set_valign(Align::Start);
+        rubberband_box.set_visible(false);
+        overlay.add_overlay(&rubberband_box);
+
         // Subtle Windows-style type-ahead jump indicator
         let jump_badge = Label::new(None);
         jump_badge.add_css_class("typer-jump-badge");
@@ -147,7 +184,31 @@ impl FilePane {
         jump_badge.set_visible(false);
         overlay.add_overlay(&jump_badge);
 
-        root.append(&overlay);
+        let home_view = HomeView::new(
+            prefs.show_home_recent_dirs,
+            prefs.show_home_recent_files,
+            prefs.max_recent_files,
+            prefs.date_format,
+            prefs.use_si_units,
+            HomeCallbacks {
+                on_navigate: callbacks.on_navigate.clone(),
+                on_open_new_tab: callbacks.on_open_new_tab.clone(),
+                on_open_file: callbacks.on_open_file.clone(),
+                get_devices: callbacks.get_devices.clone(),
+                on_devices_updated: callbacks.on_devices_updated.clone(),
+                on_status: callbacks.on_status.clone(),
+                on_error: callbacks.on_error.clone(),
+            },
+        );
+
+        let content_stack = Stack::new();
+        content_stack.set_vexpand(true);
+        content_stack.set_hexpand(true);
+        content_stack.add_named(&overlay, Some("files"));
+        content_stack.add_named(&home_view.root, Some("home"));
+        content_stack.set_visible_child_name("files");
+
+        root.append(&content_stack);
 
         // Dolphin-style collapsible bottom Filter Bar (Ctrl+I or /)
         let filter_bar = GtkBox::new(Orientation::Horizontal, 6);
@@ -172,6 +233,8 @@ impl FilePane {
             root,
             state,
             breadcrumb,
+            content_stack,
+            home_view,
             content_box,
             scroller,
             filter_bar,
@@ -179,8 +242,15 @@ impl FilePane {
             jump_badge,
             selection_container: Rc::new(RefCell::new(SelectionContainer::None)),
             active_popover: Rc::new(RefCell::new(None)),
+            rubberband_box,
+            rubberband_active: Rc::new(Cell::new(false)),
+            file_monitor: RefCell::new(None),
+            monitored_path: RefCell::new(None),
+            monitor_refresh_queued: Rc::new(Cell::new(false)),
+            self_weak: RefCell::new(std::rc::Weak::new()),
             callbacks,
         });
+        *pane.self_weak.borrow_mut() = Rc::downgrade(&pane);
 
         // Pane focus tracking (keeps FlowBox/ListBox child focus intact for native double-click)
         let click_focus = GestureClick::new();
@@ -203,6 +273,168 @@ impl FilePane {
         });
         pane.root.add_controller(click_focus);
 
+        // Rubber-band marquee drag selection on empty background space
+        let rb_drag = GestureDrag::new();
+        rb_drag.set_button(1);
+        let rb_base_selected: Rc<RefCell<HashSet<PathBuf>>> =
+            Rc::new(RefCell::new(HashSet::new()));
+        let rb_start_content: Rc<RefCell<(f64, f64)>> = Rc::new(RefCell::new((0.0, 0.0)));
+        let rb_start_overlay: Rc<RefCell<(f64, f64)>> = Rc::new(RefCell::new((0.0, 0.0)));
+        let rb_additive: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+        {
+            let pane_w = Rc::downgrade(&pane);
+            let base_sel = rb_base_selected.clone();
+            let start_c = rb_start_content.clone();
+            let start_o = rb_start_overlay.clone();
+            let add_flag = rb_additive.clone();
+            rb_drag.connect_drag_begin(move |gesture, x, y| {
+                let Some(p) = pane_w.upgrade() else { return };
+                // Do not intercept drags starting on an existing item row/child or scrollbar
+                let hit_item = p
+                    .scroller
+                    .pick(x, y, gtk4::PickFlags::DEFAULT)
+                    .map(|w| {
+                        w.is::<FlowBoxChild>()
+                            || w.is::<ListBoxRow>()
+                            || w.ancestor(FlowBoxChild::static_type()).is_some()
+                            || w.ancestor(ListBoxRow::static_type()).is_some()
+                            || w.is::<Button>()
+                            || w.ancestor(Button::static_type()).is_some()
+                            || w.is::<gtk4::Scrollbar>()
+                            || w.ancestor(gtk4::Scrollbar::static_type()).is_some()
+                    })
+                    .unwrap_or(false);
+                if hit_item {
+                    p.rubberband_active.set(false);
+                    return;
+                }
+                let mods = gesture.current_event_state();
+                let additive = mods.contains(gdk4::ModifierType::CONTROL_MASK)
+                    || mods.contains(gdk4::ModifierType::SHIFT_MASK);
+                add_flag.set(additive);
+                {
+                    let mut base = base_sel.borrow_mut();
+                    base.clear();
+                    if additive {
+                        for sp in &p.state.borrow().selected_paths {
+                            base.insert(sp.clone());
+                        }
+                    }
+                }
+                let hadj = p.scroller.hadjustment().value();
+                let vadj = p.scroller.vadjustment().value();
+                *start_o.borrow_mut() = (x, y);
+                *start_c.borrow_mut() = (x + hadj, y + vadj);
+                p.rubberband_active.set(true);
+                p.rubberband_box.set_margin_start(x.max(0.0).round() as i32);
+                p.rubberband_box.set_margin_top(y.max(0.0).round() as i32);
+                p.rubberband_box.set_size_request(0, 0);
+                p.rubberband_box.set_visible(false);
+                (p.callbacks.on_focus)();
+                p.root.grab_focus();
+            });
+        }
+        {
+            let pane_w = Rc::downgrade(&pane);
+            let base_sel = rb_base_selected.clone();
+            let start_c = rb_start_content.clone();
+            let start_o = rb_start_overlay.clone();
+            let add_flag = rb_additive.clone();
+            rb_drag.connect_drag_update(move |_, off_x, off_y| {
+                let Some(p) = pane_w.upgrade() else { return };
+                if !p.rubberband_active.get() {
+                    return;
+                }
+                if off_x.abs() < 4.0 && off_y.abs() < 4.0 && !p.rubberband_box.is_visible() {
+                    return;
+                }
+                let (sox, soy) = *start_o.borrow();
+                let (scx, scy) = *start_c.borrow();
+                let max_w = f64::from(p.scroller.width().max(1));
+                let max_h = f64::from(p.scroller.height().max(1));
+                let cur_ox = (sox + off_x).clamp(0.0, max_w);
+                let cur_oy = (soy + off_y).clamp(0.0, max_h);
+                let rx = sox.min(cur_ox);
+                let ry = soy.min(cur_oy);
+                let rw = (cur_ox - sox).abs();
+                let rh = (cur_oy - soy).abs();
+                p.rubberband_box.set_margin_start(rx.round() as i32);
+                p.rubberband_box.set_margin_top(ry.round() as i32);
+                p.rubberband_box
+                    .set_size_request(rw.round() as i32, rh.round() as i32);
+                p.rubberband_box.set_visible(true);
+
+                let hadj = p.scroller.hadjustment().value();
+                let vadj = p.scroller.vadjustment().value();
+                let cur_cx = cur_ox + hadj;
+                let cur_cy = cur_oy + vadj;
+                let rect_x1 = scx.min(cur_cx) as f32;
+                let rect_y1 = scy.min(cur_cy) as f32;
+                let rect_x2 = scx.max(cur_cx) as f32;
+                let rect_y2 = scy.max(cur_cy) as f32;
+                let base = base_sel.borrow();
+                let additive = add_flag.get();
+
+                match &*p.selection_container.borrow() {
+                    SelectionContainer::Flow(fb, items) => {
+                        for (path, child) in items {
+                            let intersects = child
+                                .compute_bounds(&p.content_box)
+                                .map(|b| {
+                                    b.x() < rect_x2
+                                        && b.x() + b.width() > rect_x1
+                                        && b.y() < rect_y2
+                                        && b.y() + b.height() > rect_y1
+                                })
+                                .unwrap_or(false);
+                            let keep = intersects || (additive && base.contains(path));
+                            if keep {
+                                if !child.is_selected() {
+                                    fb.select_child(child);
+                                }
+                            } else if child.is_selected() {
+                                fb.unselect_child(child);
+                            }
+                        }
+                    }
+                    SelectionContainer::List(lb, items) => {
+                        for (path, row) in items {
+                            let intersects = row
+                                .compute_bounds(&p.content_box)
+                                .map(|b| {
+                                    b.x() < rect_x2
+                                        && b.x() + b.width() > rect_x1
+                                        && b.y() < rect_y2
+                                        && b.y() + b.height() > rect_y1
+                                })
+                                .unwrap_or(false);
+                            let keep = intersects || (additive && base.contains(path));
+                            if keep {
+                                if !row.is_selected() {
+                                    lb.select_row(Some(row));
+                                }
+                            } else if row.is_selected() {
+                                lb.unselect_row(row);
+                            }
+                        }
+                    }
+                    SelectionContainer::None => {}
+                }
+            });
+        }
+        {
+            let pane_w = Rc::downgrade(&pane);
+            rb_drag.connect_drag_end(move |_, off_x, off_y| {
+                let Some(p) = pane_w.upgrade() else { return };
+                let was_active = p.rubberband_active.replace(false);
+                p.rubberband_box.set_visible(false);
+                if was_active && off_x.abs() < 4.0 && off_y.abs() < 4.0 && !rb_additive.get() {
+                    p.clear_selection();
+                }
+            });
+        }
+        pane.scroller.add_controller(rb_drag);
+
         // Empty-space right-click menu on folder background
         let bg_rclick = GestureClick::new();
         bg_rclick.set_button(3);
@@ -218,9 +450,13 @@ impl FilePane {
                 return;
             }
             (p.callbacks.on_focus)();
-            p.state.borrow_mut().selected_path = None;
+            {
+                let mut st = p.state.borrow_mut();
+                st.selected_path = None;
+                st.selected_paths.clear();
+            }
             p.update_selection_visuals(None);
-            (p.callbacks.on_selection_changed)(None);
+            (p.callbacks.on_selection_changed)(Vec::new());
             let dir_path = p.state.borrow().path.clone();
             let is_trash = p.state.borrow().is_trash;
             let show_hidden = p.state.borrow().show_hidden;
@@ -251,7 +487,7 @@ impl FilePane {
             let Some(p) = pane_for_drop.upgrade() else {
                 return false;
             };
-            if p.state.borrow().is_trash {
+            if p.state.borrow().is_trash || p.state.borrow().is_home {
                 return false;
             }
             let dest_dir = p.state.borrow().path.clone();
@@ -286,7 +522,7 @@ impl FilePane {
         pane.filter_entry.connect_search_changed(move |entry| {
             if let Some(p) = pane_for_filter.upgrade() {
                 p.state.borrow_mut().filter_text = entry.text().to_string();
-                p.refresh(false);
+                p.refresh(true);
             }
         });
         let pane_for_close = Rc::downgrade(&pane);
@@ -320,6 +556,19 @@ impl FilePane {
                 || modifier.contains(gdk4::ModifierType::SUPER_MASK);
 
             if !has_mod {
+                if key == gdk4::Key::Escape {
+                    if p.filter_bar.is_visible() {
+                        p.filter_entry.set_text("");
+                        p.filter_bar.set_visible(false);
+                        p.root.grab_focus();
+                        return glib::Propagation::Stop;
+                    }
+                    if !p.state.borrow().selected_paths.is_empty() {
+                        p.clear_selection();
+                        return glib::Propagation::Stop;
+                    }
+                }
+
                 if key == gdk4::Key::Return || key == gdk4::Key::KP_Enter {
                     let sel = p.selected_entry();
                     if let Some(entry) = sel {
@@ -369,9 +618,13 @@ impl FilePane {
                             let target =
                                 p.state.borrow().visible_rows.get(idx).map(|r| r.entry.clone());
                             if let Some(entry) = target {
-                                p.state.borrow_mut().selected_path = Some(entry.path.clone());
+                                {
+                                    let mut st = p.state.borrow_mut();
+                                    st.selected_path = Some(entry.path.clone());
+                                    st.selected_paths = vec![entry.path.clone()];
+                                }
                                 p.update_selection_visuals(Some(&entry.path));
-                                (p.callbacks.on_selection_changed)(Some(entry));
+                                (p.callbacks.on_selection_changed)(vec![entry]);
                             }
                         }
                         return glib::Propagation::Stop;
@@ -382,12 +635,18 @@ impl FilePane {
         });
         pane.root.add_controller(key_ctrl);
 
-        pane.refresh(true);
+        if refresh_initial {
+            pane.refresh(true);
+        }
         pane
     }
 
     pub fn set_breadcrumb_visible(&self, vis: bool) {
         self.breadcrumb.root.set_visible(vis);
+    }
+
+    pub fn set_breadcrumb_force_entry(&self, force: bool) {
+        self.breadcrumb.set_force_entry(force);
     }
 
     pub fn set_active_visual(&self, active: bool) {
@@ -399,38 +658,113 @@ impl FilePane {
     }
 
     pub fn update_selection_visuals(&self, selected: Option<&Path>) {
-        match &*self.selection_container.borrow() {
-            SelectionContainer::Flow(fb, items) => match selected {
-                Some(path) => {
-                    if let Some((_, child)) = items.iter().find(|(p, _)| p.as_path() == path) {
+        let target_widget: Option<gtk4::Widget> = match &*self.selection_container.borrow() {
+            SelectionContainer::Flow(fb, items) => {
+                fb.unselect_all();
+                selected.and_then(|path| {
+                    items.iter().find(|(p, _)| p.as_path() == path).map(|(_, child)| {
                         fb.select_child(child);
-                    }
-                }
-                None => fb.unselect_all(),
-            },
-            SelectionContainer::List(lb, items) => match selected {
-                Some(path) => {
-                    if let Some((_, row)) = items.iter().find(|(p, _)| p.as_path() == path) {
+                        child.clone().upcast::<gtk4::Widget>()
+                    })
+                })
+            }
+            SelectionContainer::List(lb, items) => {
+                lb.unselect_all();
+                selected.and_then(|path| {
+                    items.iter().find(|(p, _)| p.as_path() == path).map(|(_, row)| {
                         lb.select_row(Some(row));
-                    }
+                        row.clone().upcast::<gtk4::Widget>()
+                    })
+                })
+            }
+            SelectionContainer::None => None,
+        };
+
+        if let Some(widget) = target_widget {
+            widget.grab_focus();
+            scroll_widget_into_view(&self.scroller, &self.content_box, &widget);
+            // Retry on idle so newly populated containers (e.g. go_up focus_previous) have final layout bounds.
+            let sc_idle = self.scroller.clone();
+            let cb_idle = self.content_box.clone();
+            let w_weak = widget.downgrade();
+            glib::idle_add_local_once(move || {
+                if let Some(w) = w_weak.upgrade() {
+                    scroll_widget_into_view(&sc_idle, &cb_idle, &w);
                 }
-                None => lb.unselect_all(),
-            },
-            SelectionContainer::None => {}
+            });
         }
     }
 
+    pub fn open_home(&self) {
+        if let Some(prev) = self.file_monitor.borrow_mut().take() {
+            prev.cancel();
+        }
+        *self.monitored_path.borrow_mut() = None;
+        {
+            let mut st = self.state.borrow_mut();
+            let already_at_home_hist = st
+                .history
+                .get(st.history_idx)
+                .map(|p| recents::is_home_sentinel(p))
+                .unwrap_or(false);
+            if !already_at_home_hist {
+                let idx = st.history_idx + 1;
+                st.history.truncate(idx);
+                st.history.push(PathBuf::from(recents::HOME_SENTINEL));
+                st.history_idx = idx;
+            }
+            st.is_home = true;
+            st.is_trash = false;
+            st.selected_path = None;
+            st.selected_paths.clear();
+            st.filter_text.clear();
+        }
+        self.filter_entry.set_text("");
+        self.filter_bar.set_visible(false);
+        self.breadcrumb.set_home(true);
+        self.content_stack.set_visible_child_name("home");
+        self.home_view.refresh();
+    }
+
+    pub fn refresh_home(&self) {
+        if self.state.borrow().is_home {
+            self.home_view.refresh();
+        }
+    }
+
+    pub fn apply_prefs(&self, prefs: PanePrefs) {
+        self.state.borrow_mut().prefs = prefs;
+        self.home_view.set_prefs(
+            prefs.show_home_recent_dirs,
+            prefs.show_home_recent_files,
+            prefs.max_recent_files,
+            prefs.date_format,
+            prefs.use_si_units,
+        );
+    }
+
     pub fn navigate_to(&self, path: PathBuf) {
-        let folder_cfg = crate::app_config::FmAppConfig::get_config_for_path(&path);
+        if recents::is_home_sentinel(&path) {
+            self.open_home();
+            return;
+        }
+        let remember = self.state.borrow().prefs.remember_view_props;
+        let folder_cfg = if remember {
+            crate::app_config::FmAppConfig::get_config_for_path(&path)
+        } else {
+            None
+        };
         let mut st = self.state.borrow_mut();
+        let leaving_home = st.is_home;
         st.is_trash = false;
-        if st.path != path {
+        st.is_home = false;
+        if leaving_home || st.path != path {
             let idx = st.history_idx + 1;
             st.history.truncate(idx);
             st.history.push(path.clone());
             st.history_idx = idx;
         }
-        st.path = path;
+        st.path = path.clone();
         if let Some(fc) = folder_cfg {
             if let Some(vm) = fc.view_mode {
                 st.view_mode = vm;
@@ -454,9 +788,12 @@ impl FilePane {
             }
         }
         st.selected_path = None;
+        st.selected_paths.clear();
         st.filter_text.clear();
         drop(st);
+        recents::record_recent_dir(&path);
         self.filter_entry.set_text("");
+        self.content_stack.set_visible_child_name("files");
         self.refresh(true);
     }
 
@@ -464,10 +801,13 @@ impl FilePane {
         if let Ok(dir) = vfs::trash_files_dir() {
             let mut st = self.state.borrow_mut();
             st.is_trash = true;
+            st.is_home = false;
             st.path = dir;
             st.selected_path = None;
+            st.selected_paths.clear();
             st.filter_text.clear();
             drop(st);
+            self.content_stack.set_visible_child_name("files");
             self.refresh(true);
         }
     }
@@ -476,9 +816,16 @@ impl FilePane {
         let mut st = self.state.borrow_mut();
         if st.history_idx > 0 {
             st.history_idx -= 1;
-            st.path = st.history[st.history_idx].clone();
+            let target = st.history[st.history_idx].clone();
+            if recents::is_home_sentinel(&target) {
+                st.is_home = true;
+            } else {
+                st.is_home = false;
+                st.path = target;
+            }
             st.is_trash = false;
             st.selected_path = None;
+            st.selected_paths.clear();
             drop(st);
             self.refresh(true);
         }
@@ -488,19 +835,73 @@ impl FilePane {
         let mut st = self.state.borrow_mut();
         if st.history_idx + 1 < st.history.len() {
             st.history_idx += 1;
-            st.path = st.history[st.history_idx].clone();
+            let target = st.history[st.history_idx].clone();
+            if recents::is_home_sentinel(&target) {
+                st.is_home = true;
+            } else {
+                st.is_home = false;
+                st.path = target;
+            }
             st.is_trash = false;
             st.selected_path = None;
+            st.selected_paths.clear();
             drop(st);
             self.refresh(true);
         }
     }
 
     pub fn go_up(&self) {
-        let parent = self.state.borrow().path.parent().map(|p| p.to_path_buf());
+        if self.state.borrow().is_home {
+            let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+            self.navigate_to(home);
+            return;
+        }
+        let (prev, parent, focus_prev) = {
+            let st = self.state.borrow();
+            (
+                st.path.clone(),
+                st.path.parent().map(|p| p.to_path_buf()),
+                st.focus_previous,
+            )
+        };
         if let Some(p) = parent {
             self.navigate_to(p);
+            if focus_prev {
+                {
+                    let mut st = self.state.borrow_mut();
+                    st.selected_path = Some(prev.clone());
+                    st.selected_paths = vec![prev.clone()];
+                }
+                self.update_selection_visuals(Some(&prev));
+            }
         }
+    }
+
+    pub fn set_sort(&self, field: SortField) {
+        {
+            let mut st = self.state.borrow_mut();
+            if st.sort_field == field {
+                st.sort_dir = match st.sort_dir {
+                    SortDir::Asc => SortDir::Desc,
+                    SortDir::Desc => SortDir::Asc,
+                };
+            } else {
+                st.sort_field = field;
+                st.sort_dir = SortDir::Asc;
+            }
+        }
+        self.refresh(true);
+    }
+
+    pub fn reverse_sort(&self) {
+        {
+            let mut st = self.state.borrow_mut();
+            st.sort_dir = match st.sort_dir {
+                SortDir::Asc => SortDir::Desc,
+                SortDir::Desc => SortDir::Asc,
+            };
+        }
+        self.refresh(true);
     }
 
     pub fn edit_location(&self) {
@@ -508,6 +909,9 @@ impl FilePane {
     }
 
     pub fn toggle_filter(&self) {
+        if self.state.borrow().is_home {
+            return;
+        }
         let vis = !self.filter_bar.is_visible();
         self.filter_bar.set_visible(vis);
         if vis {
@@ -527,15 +931,54 @@ impl FilePane {
             .map(|r| r.entry.clone())
     }
 
+    pub fn selected_entries(&self) -> Vec<FileEntry> {
+        let st = self.state.borrow();
+        let set: HashSet<&PathBuf> = st.selected_paths.iter().collect();
+        st.visible_rows
+            .iter()
+            .filter(|r| set.contains(&r.entry.path))
+            .map(|r| r.entry.clone())
+            .collect()
+    }
+
+    pub fn selected_paths_list(&self) -> Vec<PathBuf> {
+        let st = self.state.borrow();
+        if !st.selected_paths.is_empty() {
+            st.selected_paths.clone()
+        } else {
+            st.selected_path.clone().into_iter().collect()
+        }
+    }
+
+    pub fn select_all(&self) {
+        match &*self.selection_container.borrow() {
+            SelectionContainer::Flow(fb, _) => fb.select_all(),
+            SelectionContainer::List(lb, _) => lb.select_all(),
+            SelectionContainer::None => {}
+        }
+    }
+
+    pub fn clear_selection(&self) {
+        {
+            let mut st = self.state.borrow_mut();
+            st.selected_path = None;
+            st.selected_paths.clear();
+        }
+        self.update_selection_visuals(None);
+        (self.callbacks.on_selection_changed)(Vec::new());
+    }
+
     pub fn copy_selected(&self) {
-        if let Some(e) = self.selected_entry() {
-            (self.callbacks.on_copy)(e.path);
+        let paths = self.selected_paths_list();
+        if !paths.is_empty() {
+            (self.callbacks.on_copy)(paths);
         }
     }
 
     pub fn cut_selected(&self) {
-        if let Some(e) = self.selected_entry() {
-            (self.callbacks.on_cut)(e.path);
+        let paths = self.selected_paths_list();
+        if !paths.is_empty() {
+            (self.callbacks.on_cut)(paths);
         }
     }
 
@@ -545,24 +988,56 @@ impl FilePane {
     }
 
     pub fn rename_selected(&self) {
-        if let Some(e) = self.selected_entry() {
-            (self.callbacks.on_rename)(e.path);
+        let paths = self.selected_paths_list();
+        if paths.len() >= 2 {
+            (self.callbacks.on_bulk_rename)(paths);
+        } else if let Some(p) = paths.into_iter().next() {
+            (self.callbacks.on_rename)(p);
+        }
+    }
+
+    pub fn reveal_path(&self, target: &Path) {
+        if target.is_dir() {
+            self.navigate_to(target.to_path_buf());
+            return;
+        }
+        if let Some(parent) = target.parent() {
+            self.navigate_to(parent.to_path_buf());
+            let mut st = self.state.borrow_mut();
+            st.selected_path = Some(target.to_path_buf());
+            st.selected_paths = vec![target.to_path_buf()];
+            drop(st);
+            self.update_selection_visuals(Some(target));
         }
     }
 
     pub fn trash_selected(&self) {
         let is_trash = self.state.borrow().is_trash;
-        if let Some(e) = self.selected_entry() {
+        let paths = self.selected_paths_list();
+        if !paths.is_empty() {
             if is_trash {
-                (self.callbacks.on_delete_perm)(e.path);
+                (self.callbacks.on_delete_perm)(paths);
             } else {
-                (self.callbacks.on_trash)(e.path);
+                (self.callbacks.on_trash)(paths);
             }
         }
     }
 
     pub fn refresh(&self, is_active: bool) {
-        let (path, is_trash, show_hidden, dirs_first, filter_text, sort_field, sort_dir, view_mode, expanded) = {
+        if self.state.borrow().is_home {
+            if let Some(prev) = self.file_monitor.borrow_mut().take() {
+                prev.cancel();
+            }
+            *self.monitored_path.borrow_mut() = None;
+            self.filter_bar.set_visible(false);
+            self.breadcrumb.set_home(is_active);
+            self.content_stack.set_visible_child_name("home");
+            self.home_view.refresh();
+            return;
+        }
+        self.content_stack.set_visible_child_name("files");
+
+        let (path, is_trash, show_hidden, dirs_first, filter_text, sort_field, sort_dir, view_mode, expanded, prefs) = {
             let st = self.state.borrow();
             (
                 st.path.clone(),
@@ -574,17 +1049,27 @@ impl FilePane {
                 st.sort_dir,
                 st.view_mode,
                 st.expanded.clone(),
+                st.prefs,
             )
         };
 
         self.breadcrumb
             .set_path(&path, is_active, self.callbacks.on_navigate.clone());
+        self.ensure_directory_monitor(&path, is_trash);
 
         let base_entries = if is_trash {
             vfs::list_trash_entries().unwrap_or_default()
         } else {
-            match vfs::list_dir(&path, show_hidden, &filter_text, sort_field, sort_dir, dirs_first)
-            {
+            match vfs::list_dir(
+                &path,
+                show_hidden,
+                &filter_text,
+                sort_field,
+                sort_dir,
+                dirs_first,
+                prefs.natural_sort,
+                prefs.case_sensitive_sort,
+            ) {
                 Ok(entries) => entries,
                 Err(e) => {
                     (self.callbacks.on_error)(
@@ -597,7 +1082,7 @@ impl FilePane {
         };
 
         let mut rows: Vec<FlatRow> = Vec::new();
-        if view_mode == ViewMode::Details && !is_trash {
+        if view_mode == ViewMode::Details && !is_trash && prefs.expandable_folders {
             for e in base_entries {
                 flatten_rows(
                     e,
@@ -608,6 +1093,8 @@ impl FilePane {
                     sort_field,
                     sort_dir,
                     dirs_first,
+                    prefs.natural_sort,
+                    prefs.case_sensitive_sort,
                     &mut rows,
                 );
             }
@@ -633,24 +1120,116 @@ impl FilePane {
             empty.add_css_class("typer-muted");
             empty.set_margin_top(60);
             self.content_box.append(&empty);
-            self.state.borrow_mut().visible_rows = Vec::new();
+            let mut st = self.state.borrow_mut();
+            st.visible_rows = Vec::new();
+            st.selected_path = None;
+            st.selected_paths.clear();
             return;
         }
 
-        let selected_opt = self.state.borrow().selected_path.clone();
-        self.state.borrow_mut().visible_rows = rows.clone();
+        let show_all = self.state.borrow().show_all_override.as_deref() == Some(path.as_path());
+        const MAX_RENDER_ROWS: usize = 1500;
+        let total_count = rows.len();
+        let display_rows: &[FlatRow] = if !show_all && total_count > MAX_RENDER_ROWS {
+            let banner = GtkBox::new(Orientation::Horizontal, 8);
+            banner.set_margin_start(10);
+            banner.set_margin_end(10);
+            banner.set_margin_top(6);
+            banner.set_margin_bottom(4);
+            let blbl = Label::new(Some(&format!(
+                "Showing first {} of {} items to keep scrolling smooth.",
+                MAX_RENDER_ROWS, total_count
+            )));
+            blbl.add_css_class("typer-muted");
+            blbl.set_halign(Align::Start);
+            blbl.set_hexpand(true);
+            let show_all_btn = Button::with_label(&format!("Show All {}", total_count));
+            show_all_btn.add_css_class("flat");
+            let pw = self.self_weak.clone();
+            let p_cap = path.clone();
+            show_all_btn.connect_clicked(move |_| {
+                if let Some(p) = pw.upgrade() {
+                    p.state.borrow_mut().show_all_override = Some(p_cap.clone());
+                    p.refresh(true);
+                }
+            });
+            banner.append(&blbl);
+            banner.append(&show_all_btn);
+            self.content_box.append(&banner);
+            &rows[..MAX_RENDER_ROWS]
+        } else {
+            &rows[..]
+        };
+
+        let selected_set: HashSet<PathBuf> = self
+            .state
+            .borrow()
+            .selected_paths
+            .iter()
+            .cloned()
+            .collect();
+        self.state.borrow_mut().visible_rows = display_rows.to_vec();
 
         match view_mode {
-            ViewMode::Details => self.render_details(&rows, selected_opt, is_trash),
+            ViewMode::Details => self.render_details(display_rows, &selected_set, is_trash),
             ViewMode::Icons | ViewMode::Compact => {
-                self.render_flow(&rows, selected_opt, view_mode == ViewMode::Icons)
+                self.render_flow(display_rows, &selected_set, view_mode == ViewMode::Icons)
             }
         }
     }
 
-    fn render_details(&self, rows: &[FlatRow], selected_opt: Option<PathBuf>, is_trash: bool) {
-        let cur_field = self.state.borrow().sort_field;
-        let cur_dir = self.state.borrow().sort_dir;
+    fn ensure_directory_monitor(&self, path: &Path, is_trash: bool) {
+        if is_trash {
+            if let Some(prev) = self.file_monitor.borrow_mut().take() {
+                prev.cancel();
+            }
+            *self.monitored_path.borrow_mut() = None;
+            return;
+        }
+        if self.monitored_path.borrow().as_deref() == Some(path) {
+            return;
+        }
+        if let Some(prev) = self.file_monitor.borrow_mut().take() {
+            prev.cancel();
+        }
+        *self.monitored_path.borrow_mut() = Some(path.to_path_buf());
+        if let Ok(mon) = gio::File::for_path(path)
+            .monitor_directory(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE)
+        {
+            let queued = self.monitor_refresh_queued.clone();
+            let cur_monitored = self.monitored_path.borrow().clone();
+            let self_w = self.self_weak.borrow().clone();
+            mon.connect_changed(move |_, _, _, _| {
+                if queued.replace(true) {
+                    return;
+                }
+                let q = queued.clone();
+                let exp = cur_monitored.clone();
+                let sw = self_w.clone();
+                glib::timeout_add_local_once(Duration::from_millis(280), move || {
+                    q.set(false);
+                    if let Some(p) = sw.upgrade() {
+                        let still_here = {
+                            let b = p.state.borrow();
+                            !b.is_home && !b.is_trash && Some(b.path.clone()) == exp
+                        };
+                        if still_here {
+                            p.refresh(true);
+                        }
+                    }
+                });
+            });
+            *self.file_monitor.borrow_mut() = Some(mon);
+        }
+    }
+
+    fn render_details(&self, rows: &[FlatRow], selected_set: &HashSet<PathBuf>, is_trash: bool) {
+        let (cur_field, cur_dir, prefs) = {
+            let st = self.state.borrow();
+            (st.sort_field, st.sort_dir, st.prefs)
+        };
+        let rel_date = prefs.date_format == DateFormat::Relative;
+        let show_exp = prefs.expandable_folders && !is_trash;
 
         let make_col_header =
             |title: &str, field: SortField, width_px: i32, hexpand: bool, right_align: bool| {
@@ -668,23 +1247,11 @@ impl FilePane {
                 if let Some(child) = btn.child() {
                     child.set_halign(if right_align { Align::End } else { Align::Start });
                 }
-                let st_sort = self.state.clone();
-                let cur_p = self.state.borrow().path.clone();
-                let nav_cb = self.callbacks.on_navigate.clone();
+                let self_w = self.self_weak.borrow().clone();
                 btn.connect_clicked(move |_| {
-                    {
-                        let mut st = st_sort.borrow_mut();
-                        if st.sort_field == field {
-                            st.sort_dir = match st.sort_dir {
-                                SortDir::Asc => SortDir::Desc,
-                                SortDir::Desc => SortDir::Asc,
-                            };
-                        } else {
-                            st.sort_field = field;
-                            st.sort_dir = SortDir::Asc;
-                        }
+                    if let Some(p) = self_w.upgrade() {
+                        p.set_sort(field);
                     }
-                    nav_cb(cur_p.clone());
                 });
                 btn
             };
@@ -693,44 +1260,64 @@ impl FilePane {
         header_row.add_css_class("typer-col-header");
         header_row.set_margin_start(6);
         header_row.set_margin_end(6);
-        let exp_hdr_pad = GtkBox::new(Orientation::Horizontal, 0);
-        exp_hdr_pad.set_width_request(24);
-        header_row.append(&exp_hdr_pad);
+        if show_exp {
+            let exp_hdr_pad = GtkBox::new(Orientation::Horizontal, 0);
+            exp_hdr_pad.set_width_request(24);
+            header_row.append(&exp_hdr_pad);
+        }
         header_row.append(&make_col_header("Name", SortField::Name, 0, true, false));
-        header_row.append(&make_col_header("Size", SortField::Size, 84, false, true));
-        header_row.append(&make_col_header("Description", SortField::Type, 136, false, false));
-        header_row.append(&make_col_header("Modified", SortField::Modified, 144, false, true));
+        if prefs.show_col_size {
+            header_row.append(&make_col_header("Size", SortField::Size, 84, false, true));
+        }
+        if prefs.show_col_type {
+            header_row.append(&make_col_header("Description", SortField::Type, 136, false, false));
+        }
+        if prefs.show_col_permissions {
+            let perm_hdr = Label::new(Some("Permissions"));
+            perm_hdr.add_css_class("typer-muted");
+            perm_hdr.set_width_request(96);
+            perm_hdr.set_xalign(0.0);
+            header_row.append(&perm_hdr);
+        }
+        if prefs.show_col_modified {
+            header_row.append(&make_col_header("Modified", SortField::Modified, 144, false, true));
+        }
         self.content_box.append(&header_row);
 
         let list = ListBox::new();
         list.add_css_class("typer-list");
-        list.set_selection_mode(gtk4::SelectionMode::Single);
-        list.set_activate_on_single_click(false);
+        list.set_selection_mode(gtk4::SelectionMode::Multiple);
+        list.set_activate_on_single_click(prefs.single_click_open);
 
         {
             let st_sel = self.state.clone();
             let cb_sel = self.callbacks.clone();
-            list.connect_row_selected(move |_, row_opt| {
-                let entry_opt = row_opt.and_then(|r| {
-                    let idx = r.index();
-                    if idx >= 0 {
-                        st_sel
-                            .borrow()
-                            .visible_rows
-                            .get(idx as usize)
-                            .map(|row| row.entry.clone())
-                    } else {
-                        None
-                    }
-                });
-                if let Some(entry) = entry_opt {
-                    st_sel.borrow_mut().selected_path = Some(entry.path.clone());
-                    (cb_sel.on_focus)();
-                    (cb_sel.on_selection_changed)(Some(entry));
-                } else {
-                    st_sel.borrow_mut().selected_path = None;
-                    (cb_sel.on_selection_changed)(None);
+            list.connect_selected_rows_changed(move |lb| {
+                let entries: Vec<FileEntry> = {
+                    let st = st_sel.borrow();
+                    lb.selected_rows()
+                        .into_iter()
+                        .filter_map(|r| {
+                            let idx = r.index();
+                            if idx >= 0 {
+                                st.visible_rows
+                                    .get(idx as usize)
+                                    .map(|row| row.entry.clone())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                };
+                {
+                    let mut st = st_sel.borrow_mut();
+                    st.selected_paths = entries.iter().map(|e| e.path.clone()).collect();
+                    st.selected_path = entries.last().map(|e| e.path.clone());
                 }
+                if !entries.is_empty() {
+                    (cb_sel.on_focus)();
+                }
+                (cb_sel.on_selection_changed)(entries);
             });
         }
 
@@ -757,7 +1344,7 @@ impl FilePane {
         }
 
         let mut list_rows: Vec<(PathBuf, ListBoxRow)> = Vec::with_capacity(rows.len());
-        let mut to_select: Option<ListBoxRow> = None;
+        let mut to_select: Vec<ListBoxRow> = Vec::new();
 
         for row_data in rows {
             let entry = &row_data.entry;
@@ -765,68 +1352,86 @@ impl FilePane {
             row_box.add_css_class("typer-row");
             row_box.set_margin_start((row_data.depth as i32) * 16);
 
-            if entry.is_dir && !is_trash {
-                let expanded = self.state.borrow().expanded.contains(&entry.path);
-                let exp_btn = Button::from_icon_name(if expanded {
-                    "pan-down-symbolic"
+            if show_exp {
+                if entry.is_dir {
+                    let expanded = self.state.borrow().expanded.contains(&entry.path);
+                    let exp_btn = Button::from_icon_name(if expanded {
+                        "pan-down-symbolic"
+                    } else {
+                        "pan-end-symbolic"
+                    });
+                    exp_btn.add_css_class("flat");
+                    exp_btn.set_width_request(24);
+                    let self_w = self.self_weak.borrow().clone();
+                    let exp_path = entry.path.clone();
+                    exp_btn.connect_clicked(move |_| {
+                        if let Some(p) = self_w.upgrade() {
+                            {
+                                let mut st = p.state.borrow_mut();
+                                if !st.expanded.remove(&exp_path) {
+                                    st.expanded.insert(exp_path.clone());
+                                }
+                            }
+                            p.refresh(true);
+                        }
+                    });
+                    row_box.append(&exp_btn);
                 } else {
-                    "pan-end-symbolic"
-                });
-                exp_btn.add_css_class("flat");
-                exp_btn.set_width_request(24);
-                let st_exp = self.state.clone();
-                let exp_path = entry.path.clone();
-                let cur_p = self.state.borrow().path.clone();
-                let nav_cb = self.callbacks.on_navigate.clone();
-                exp_btn.connect_clicked(move |_| {
-                    let mut st = st_exp.borrow_mut();
-                    if !st.expanded.remove(&exp_path) {
-                        st.expanded.insert(exp_path.clone());
-                    }
-                    drop(st);
-                    nav_cb(cur_p.clone());
-                });
-                row_box.append(&exp_btn);
-            } else {
-                let pad = GtkBox::new(Orientation::Horizontal, 0);
-                pad.set_width_request(24);
-                row_box.append(&pad);
+                    let pad = GtkBox::new(Orientation::Horizontal, 0);
+                    pad.set_width_request(24);
+                    row_box.append(&pad);
+                }
             }
 
             let icon = Image::from_icon_name(icon_name_for(entry));
-            icon.set_pixel_size(16);
+            icon.set_pixel_size(prefs.compact_icon_size_px.clamp(16, 48) as i32);
             let name = Label::new(Some(&entry.name));
             name.set_hexpand(true);
             name.set_halign(Align::Start);
             name.set_ellipsize(gtk4::pango::EllipsizeMode::End);
 
-            let size = Label::new(Some(&if entry.is_dir {
-                String::new()
-            } else {
-                vfs::format_bytes(entry.size)
-            }));
-            size.add_css_class("typer-muted");
-            size.add_css_class("typer-mono");
-            size.set_width_request(84);
-            size.set_xalign(1.0);
-
-            let kind = Label::new(Some(&entry.mime_label));
-            kind.add_css_class("typer-muted");
-            kind.set_width_request(136);
-            kind.set_xalign(0.0);
-            kind.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-
-            let date = Label::new(Some(&vfs::format_date(entry.modified_secs)));
-            date.add_css_class("typer-muted");
-            date.add_css_class("typer-mono");
-            date.set_width_request(144);
-            date.set_xalign(1.0);
-
             row_box.append(&icon);
             row_box.append(&name);
-            row_box.append(&size);
-            row_box.append(&kind);
-            row_box.append(&date);
+
+            if prefs.show_col_size {
+                let size = Label::new(Some(&if entry.is_dir {
+                    String::new()
+                } else {
+                    vfs::format_bytes_with(entry.size, prefs.use_si_units)
+                }));
+                size.add_css_class("typer-muted");
+                size.add_css_class("typer-mono");
+                size.set_width_request(84);
+                size.set_xalign(1.0);
+                row_box.append(&size);
+            }
+
+            if prefs.show_col_type {
+                let kind = Label::new(Some(&entry.mime_label));
+                kind.add_css_class("typer-muted");
+                kind.set_width_request(136);
+                kind.set_xalign(0.0);
+                kind.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                row_box.append(&kind);
+            }
+
+            if prefs.show_col_permissions {
+                let perms = Label::new(Some(&vfs::format_permissions(entry.mode, entry.is_dir)));
+                perms.add_css_class("typer-muted");
+                perms.add_css_class("typer-mono");
+                perms.set_width_request(96);
+                perms.set_xalign(0.0);
+                row_box.append(&perms);
+            }
+
+            if prefs.show_col_modified {
+                let date = Label::new(Some(&vfs::format_date_with(entry.modified_secs, rel_date)));
+                date.add_css_class("typer-muted");
+                date.add_css_class("typer-mono");
+                date.set_width_request(144);
+                date.set_xalign(1.0);
+                row_box.append(&date);
+            }
 
             let lrow = ListBoxRow::new();
             lrow.set_selectable(true);
@@ -835,26 +1440,30 @@ impl FilePane {
             self.attach_item_interactions(&lrow, &row_box, entry, is_trash, {
                 let lb_sel = list.clone();
                 let r_sel = lrow.clone();
-                Box::new(move || lb_sel.select_row(Some(&r_sel)))
+                Box::new(move || {
+                    lb_sel.unselect_all();
+                    lb_sel.select_row(Some(&r_sel));
+                })
             });
-            if selected_opt.as_deref() == Some(entry.path.as_path()) {
-                to_select = Some(lrow.clone());
+            if selected_set.contains(&entry.path) {
+                to_select.push(lrow.clone());
             }
             list_rows.push((entry.path.clone(), lrow.clone()));
             list.append(&lrow);
         }
 
-        if let Some(r) = to_select {
+        for r in to_select {
             list.select_row(Some(&r));
         }
         *self.selection_container.borrow_mut() = SelectionContainer::List(list.clone(), list_rows);
         self.content_box.append(&list);
     }
 
-    fn render_flow(&self, rows: &[FlatRow], selected_opt: Option<PathBuf>, is_icons: bool) {
+    fn render_flow(&self, rows: &[FlatRow], selected_set: &HashSet<PathBuf>, is_icons: bool) {
+        let prefs = self.state.borrow().prefs;
         let flow = FlowBox::new();
-        flow.set_selection_mode(gtk4::SelectionMode::Single);
-        flow.set_activate_on_single_click(false);
+        flow.set_selection_mode(gtk4::SelectionMode::Multiple);
+        flow.set_activate_on_single_click(prefs.single_click_open);
         flow.set_homogeneous(true);
         flow.set_valign(Align::Start);
         flow.set_max_children_per_line(14);
@@ -869,26 +1478,31 @@ impl FilePane {
             let st_sel = self.state.clone();
             let cb_sel = self.callbacks.clone();
             flow.connect_selected_children_changed(move |fb| {
-                let entry_opt = fb.selected_children().first().and_then(|c| {
-                    let idx = c.index();
-                    if idx >= 0 {
-                        st_sel
-                            .borrow()
-                            .visible_rows
-                            .get(idx as usize)
-                            .map(|r| r.entry.clone())
-                    } else {
-                        None
-                    }
-                });
-                if let Some(entry) = entry_opt {
-                    st_sel.borrow_mut().selected_path = Some(entry.path.clone());
-                    (cb_sel.on_focus)();
-                    (cb_sel.on_selection_changed)(Some(entry));
-                } else {
-                    st_sel.borrow_mut().selected_path = None;
-                    (cb_sel.on_selection_changed)(None);
+                let entries: Vec<FileEntry> = {
+                    let st = st_sel.borrow();
+                    fb.selected_children()
+                        .into_iter()
+                        .filter_map(|c| {
+                            let idx = c.index();
+                            if idx >= 0 {
+                                st.visible_rows
+                                    .get(idx as usize)
+                                    .map(|r| r.entry.clone())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                };
+                {
+                    let mut st = st_sel.borrow_mut();
+                    st.selected_paths = entries.iter().map(|e| e.path.clone()).collect();
+                    st.selected_path = entries.last().map(|e| e.path.clone());
                 }
+                if !entries.is_empty() {
+                    (cb_sel.on_focus)();
+                }
+                (cb_sel.on_selection_changed)(entries);
             });
         }
 
@@ -916,34 +1530,55 @@ impl FilePane {
 
         let is_trash = self.state.borrow().is_trash;
         let mut flow_items: Vec<(PathBuf, FlowBoxChild)> = Vec::with_capacity(rows.len());
-        let mut to_select: Option<FlowBoxChild> = None;
+        let mut to_select: Vec<FlowBoxChild> = Vec::new();
+        let mut thumb_count = 0usize;
+        const MAX_INLINE_THUMBS: usize = 80;
+        const MAX_THUMB_BYTES: u64 = 15 * 1024 * 1024;
 
         for row_data in rows {
             let entry = &row_data.entry;
             let cell = if is_icons {
+                let sz = prefs.icon_size_px.clamp(24, 96) as i32;
                 let b = GtkBox::new(Orientation::Vertical, 4);
                 b.add_css_class("typer-icon-cell");
-                b.set_width_request(90);
-                let img = Image::from_icon_name(icon_name_for(entry));
-                img.set_pixel_size(46);
-                img.set_halign(Align::Center);
+                b.set_width_request((sz + 44).max(80));
+                if prefs.show_icon_thumbnails
+                    && !is_trash
+                    && entry.is_image()
+                    && entry.size > 0
+                    && entry.size <= MAX_THUMB_BYTES
+                    && thumb_count < MAX_INLINE_THUMBS
+                {
+                    thumb_count += 1;
+                    let pic = gtk4::Picture::for_filename(&entry.path);
+                    pic.set_can_shrink(true);
+                    pic.set_content_fit(gtk4::ContentFit::Cover);
+                    pic.set_size_request(sz, sz);
+                    pic.set_halign(Align::Center);
+                    b.append(&pic);
+                } else {
+                    let img = Image::from_icon_name(icon_name_for(entry));
+                    img.set_pixel_size(sz);
+                    img.set_halign(Align::Center);
+                    b.append(&img);
+                }
                 let lbl = Label::new(Some(&entry.name));
-                lbl.set_max_width_chars(13);
+                lbl.set_max_width_chars(((sz + 44) / 7).clamp(11, 20));
                 lbl.set_wrap(true);
                 lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
                 lbl.set_lines(2);
                 lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
                 lbl.set_justify(gtk4::Justification::Center);
                 lbl.set_halign(Align::Center);
-                b.append(&img);
                 b.append(&lbl);
                 b
             } else {
+                let sz = prefs.compact_icon_size_px.clamp(16, 48) as i32;
                 let b = GtkBox::new(Orientation::Horizontal, 6);
                 b.add_css_class("typer-row");
-                b.set_width_request(170);
+                b.set_width_request((154 + sz).max(170));
                 let img = Image::from_icon_name(icon_name_for(entry));
-                img.set_pixel_size(16);
+                img.set_pixel_size(sz);
                 let lbl = Label::new(Some(&entry.name));
                 lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
                 lbl.set_halign(Align::Start);
@@ -957,16 +1592,19 @@ impl FilePane {
             self.attach_item_interactions(&fchild, &cell, entry, is_trash, {
                 let fb_sel = flow.clone();
                 let c_sel = fchild.clone();
-                Box::new(move || fb_sel.select_child(&c_sel))
+                Box::new(move || {
+                    fb_sel.unselect_all();
+                    fb_sel.select_child(&c_sel);
+                })
             });
-            if selected_opt.as_deref() == Some(entry.path.as_path()) {
-                to_select = Some(fchild.clone());
+            if selected_set.contains(&entry.path) {
+                to_select.push(fchild.clone());
             }
             flow_items.push((entry.path.clone(), fchild.clone()));
             flow.insert(&fchild, -1);
         }
 
-        if let Some(c) = to_select {
+        for c in to_select {
             flow.select_child(&c);
         }
         *self.selection_container.borrow_mut() = SelectionContainer::Flow(flow.clone(), flow_items);
@@ -981,6 +1619,19 @@ impl FilePane {
         is_trash: bool,
         select_item: Box<dyn Fn()>,
     ) {
+        // Middle-click folder to open in a new tab (PCManFM / Dolphin)
+        if entry.is_dir && !is_trash {
+            let mclick = GestureClick::new();
+            mclick.set_button(2);
+            let mt_path = entry.path.clone();
+            let mt_cb = self.callbacks.on_open_new_tab.clone();
+            mclick.connect_pressed(move |gesture, _, _, _| {
+                gesture.set_state(gtk4::EventSequenceState::Claimed);
+                mt_cb(mt_path.clone());
+            });
+            widget.add_controller(mclick);
+        }
+
         let rclick = GestureClick::new();
         rclick.set_button(3);
         let entry_r = entry.clone();
@@ -994,14 +1645,36 @@ impl FilePane {
             let Some(w) = widget_weak.upgrade() else { return };
             let Some(root_box) = root_weak.upgrade() else { return };
             gesture.set_state(gtk4::EventSequenceState::Claimed);
-            {
+            let already_selected = {
                 let mut st = st_r.borrow_mut();
                 st.last_item_rclick = Some(Instant::now());
-                st.selected_path = Some(entry_r.path.clone());
-            }
+                let keep = st.selected_paths.contains(&entry_r.path);
+                if !keep {
+                    st.selected_path = Some(entry_r.path.clone());
+                    st.selected_paths = vec![entry_r.path.clone()];
+                }
+                keep
+            };
             (cb_r.on_focus)();
-            select_item();
-            (cb_r.on_selection_changed)(Some(entry_r.clone()));
+            if !already_selected {
+                select_item();
+            }
+            let selected_entries: Vec<FileEntry> = {
+                let st = st_r.borrow();
+                let set: HashSet<&PathBuf> = st.selected_paths.iter().collect();
+                let matched: Vec<FileEntry> = st
+                    .visible_rows
+                    .iter()
+                    .filter(|r| set.contains(&r.entry.path))
+                    .map(|r| r.entry.clone())
+                    .collect();
+                if matched.is_empty() {
+                    vec![entry_r.clone()]
+                } else {
+                    matched
+                }
+            };
+            (cb_r.on_selection_changed)(selected_entries.clone());
             let (rx, ry) = map_point_to_root(&w, &root_box, x, y);
             show_item_context_popover(
                 &root_box,
@@ -1009,6 +1682,7 @@ impl FilePane {
                 rx,
                 ry,
                 &entry_r,
+                &selected_entries,
                 &dir_path,
                 is_trash,
                 &cb_r,
@@ -1020,11 +1694,23 @@ impl FilePane {
             let drag_src = DragSource::new();
             drag_src.set_actions(gdk4::DragAction::MOVE | gdk4::DragAction::COPY);
             let drag_path = entry.path.clone();
+            let st_drag = self.state.clone();
             drag_src.connect_prepare(move |_, _, _| {
-                let uri = format!("{}\r\n", gio::File::for_path(&drag_path).uri());
+                let paths = {
+                    let st = st_drag.borrow();
+                    if st.selected_paths.len() > 1 && st.selected_paths.contains(&drag_path) {
+                        st.selected_paths.clone()
+                    } else {
+                        vec![drag_path.clone()]
+                    }
+                };
+                let uri_list: String = paths
+                    .into_iter()
+                    .map(|p| format!("{}\r\n", gio::File::for_path(&p).uri()))
+                    .collect();
                 Some(gdk4::ContentProvider::for_bytes(
                     "text/uri-list",
-                    &glib::Bytes::from(uri.as_bytes()),
+                    &glib::Bytes::from(uri_list.as_bytes()),
                 ))
             });
             let vis_drag = visual.clone();
@@ -1102,15 +1788,24 @@ fn flatten_rows(
     sort_field: SortField,
     sort_dir: SortDir,
     dirs_first: bool,
+    natural_sort: bool,
+    case_sensitive_sort: bool,
     out: &mut Vec<FlatRow>,
 ) {
     let should_walk = entry.is_dir && depth < 5 && expanded.contains(&entry.path);
     let path = entry.path.clone();
     out.push(FlatRow { entry, depth });
     if should_walk {
-        if let Ok(children) =
-            vfs::list_dir(&path, show_hidden, filter_text, sort_field, sort_dir, dirs_first)
-        {
+        if let Ok(children) = vfs::list_dir(
+            &path,
+            show_hidden,
+            filter_text,
+            sort_field,
+            sort_dir,
+            dirs_first,
+            natural_sort,
+            case_sensitive_sort,
+        ) {
             for child in children {
                 flatten_rows(
                     child,
@@ -1121,10 +1816,38 @@ fn flatten_rows(
                     sort_field,
                     sort_dir,
                     dirs_first,
+                    natural_sort,
+                    case_sensitive_sort,
                     out,
                 );
             }
         }
+    }
+}
+
+fn scroll_widget_into_view(
+    scroller: &ScrolledWindow,
+    content_box: &GtkBox,
+    target: &gtk4::Widget,
+) {
+    let vadj = scroller.vadjustment();
+    let page = vadj.page_size();
+    if page <= 0.0 {
+        return;
+    }
+    let Some(bounds) = target.compute_bounds(content_box) else {
+        return;
+    };
+    let item_top = f64::from(bounds.y());
+    let item_bottom = item_top + f64::from(bounds.height());
+    let view_top = vadj.value();
+    let view_bottom = view_top + page;
+    let pad = 8.0;
+    if item_top < view_top + pad {
+        vadj.set_value((item_top - pad).max(vadj.lower()));
+    } else if item_bottom > view_bottom - pad {
+        let max_val = (vadj.upper() - page).max(vadj.lower());
+        vadj.set_value((item_bottom + pad - page).min(max_val));
     }
 }
 
@@ -1229,18 +1952,214 @@ fn show_item_context_popover(
     x: f64,
     y: f64,
     entry: &FileEntry,
+    selected: &[FileEntry],
     current_dir: &Path,
     is_trash: bool,
     cb: &PaneCallbacks,
 ) {
     let (pop, menu) = new_rect_popover(parent, active_slot, x, y);
+    let sel_paths: Vec<PathBuf> = selected.iter().map(|e| e.path.clone()).collect();
+    let count = sel_paths.len();
+
+    if count > 1 {
+        if is_trash {
+            let rp = sel_paths.clone();
+            let rcb = cb.on_restore.clone();
+            append_menu_row(
+                &pop,
+                &menu,
+                &format!("Restore {} Items", count),
+                None,
+                Box::new(move || rcb(rp.clone())),
+            );
+
+            let dp = sel_paths;
+            let dcb = cb.on_delete_perm.clone();
+            append_menu_row(
+                &pop,
+                &menu,
+                &format!("Delete {} Items Permanently", count),
+                Some("Del"),
+                Box::new(move || dcb(dp.clone())),
+            );
+        } else {
+            let xp = sel_paths.clone();
+            let xcb = cb.on_cut.clone();
+            append_menu_row(
+                &pop,
+                &menu,
+                &format!("Cut ({})", count),
+                Some("Ctrl+X"),
+                Box::new(move || xcb(xp.clone())),
+            );
+
+            let cp = sel_paths.clone();
+            let ccb = cb.on_copy.clone();
+            append_menu_row(
+                &pop,
+                &menu,
+                &format!("Copy ({})", count),
+                Some("Ctrl+C"),
+                Box::new(move || ccb(cp.clone())),
+            );
+
+            if let Some(disp) = gdk4::Display::default() {
+                let joined = sel_paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let st_cp = cb.on_status.clone();
+                append_menu_row(
+                    &pop,
+                    &menu,
+                    &format!("Copy {} Paths", count),
+                    None,
+                    Box::new(move || {
+                        disp.clipboard().set_text(&joined);
+                        st_cp(format!("Copied {} paths to clipboard", count));
+                    }),
+                );
+            }
+
+            let br_paths = sel_paths.clone();
+            let br_cb = cb.on_bulk_rename.clone();
+            append_menu_row(
+                &pop,
+                &menu,
+                &format!("Bulk Rename ({} Items)...", count),
+                Some("F2"),
+                Box::new(move || br_cb(br_paths.clone())),
+            );
+
+            menu.append(&Separator::new(Orientation::Horizontal));
+
+            let archive_stem = current_dir
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "archive".to_string());
+            for (fmt_label, use_zip) in [
+                (format!("Compress {} Items to .tar.gz", count), false),
+                (format!("Compress {} Items to .zip", count), true),
+            ] {
+                let srcs = sel_paths.clone();
+                let dir_cz = current_dir.to_path_buf();
+                let stem_cz = archive_stem.clone();
+                let nav_cz = cb.on_navigate.clone();
+                let st_cz = cb.on_status.clone();
+                let er_cz = cb.on_error.clone();
+                let arch_cz = cb.on_archive_created.clone();
+                append_menu_row(
+                    &pop,
+                    &menu,
+                    &fmt_label,
+                    None,
+                    Box::new(move || {
+                        st_cz(format!("Compressing {} items…", srcs.len()));
+                        let srcs_work = srcs.clone();
+                        let base_work = dir_cz.clone();
+                        let stem_work = stem_cz.clone();
+                        let nav_done = nav_cz.clone();
+                        let dir_done = dir_cz.clone();
+                        let st_done = st_cz.clone();
+                        let er_done = er_cz.clone();
+                        let arch_done = arch_cz.clone();
+                        kdeconnect::run_async(
+                            move || vfs::compress_entries(&srcs_work, &base_work, &stem_work, use_zip),
+                            move |res| match res {
+                                Ok(out) => {
+                                    let out_name = out
+                                        .file_name()
+                                        .unwrap_or_default()
+                                        .to_string_lossy()
+                                        .to_string();
+                                    arch_done(out);
+                                    nav_done(dir_done);
+                                    st_done(format!("Created {}", out_name));
+                                }
+                                Err(e) => {
+                                    st_done("Ready".into());
+                                    er_done("Compress Failed".into(), e.to_string());
+                                }
+                            },
+                        );
+                    }),
+                );
+            }
+
+            if !selected.iter().any(|e| e.is_dir) {
+                let devices: Vec<KdeDevice> = (cb.get_devices)()
+                    .into_iter()
+                    .filter(|d| d.reachable)
+                    .collect();
+                if !devices.is_empty() {
+                    menu.append(&Separator::new(Orientation::Horizontal));
+                    let lbl = Label::new(Some(&format!("Send {} Items to Device", count)));
+                    lbl.add_css_class("typer-muted");
+                    lbl.set_halign(Align::Start);
+                    lbl.set_margin_start(10);
+                    lbl.set_margin_top(2);
+                    lbl.set_margin_bottom(2);
+                    menu.append(&lbl);
+
+                    for dev in devices {
+                        let dev_clone = dev.clone();
+                        let fpaths = sel_paths.clone();
+                        let status = cb.on_status.clone();
+                        let err_cb = cb.on_error.clone();
+                        append_menu_row(
+                            &pop,
+                            &menu,
+                            &dev.name,
+                            None,
+                            Box::new(move || {
+                                let dname = dev_clone.name.clone();
+                                let n = fpaths.len();
+                                let st = status.clone();
+                                let er = err_cb.clone();
+                                st(format!("Sending {} items to {}…", n, dname));
+                                kdeconnect::share_files_async(
+                                    dev_clone.clone(),
+                                    fpaths.clone(),
+                                    move |res| match res {
+                                        Ok(()) => st(format!("Sent {} items to {}", n, dname)),
+                                        Err(e) => {
+                                            st("Ready".into());
+                                            er("Send Failed".into(), format!("{}: {}", dname, e));
+                                        }
+                                    },
+                                );
+                            }),
+                        );
+                    }
+                }
+            }
+
+            menu.append(&Separator::new(Orientation::Horizontal));
+
+            let tp = sel_paths;
+            let tcb = cb.on_trash.clone();
+            append_menu_row(
+                &pop,
+                &menu,
+                &format!("Move {} Items to Trash", count),
+                Some("Del"),
+                Box::new(move || tcb(tp.clone())),
+            );
+        }
+
+        pop.set_child(Some(&menu));
+        pop.popup();
+        return;
+    }
 
     if is_trash {
-        let rp = entry.path.clone();
+        let rp = vec![entry.path.clone()];
         let rcb = cb.on_restore.clone();
         append_menu_row(&pop, &menu, "Restore", None, Box::new(move || rcb(rp.clone())));
 
-        let dp = entry.path.clone();
+        let dp = vec![entry.path.clone()];
         let dcb = cb.on_delete_perm.clone();
         append_menu_row(
             &pop,
@@ -1332,10 +2251,12 @@ fn show_item_context_popover(
                             let dir_done = dir.clone();
                             let st_done = st_ext.clone();
                             let er_done = er_ext.clone();
+                            let arch_done = cb.on_archive_created.clone();
                             kdeconnect::run_async(
                                 move || vfs::extract_archive(&ap_work, sub),
                                 move |res| match res {
-                                    Ok(_) => {
+                                    Ok(out) => {
+                                        arch_done(out);
                                         nav_done(dir_done);
                                         st_done(format!("Extracted {}", fname));
                                     }
@@ -1422,6 +2343,8 @@ fn show_item_context_popover(
             let mime = entry.mime_essence();
             let apps = gio::AppInfo::recommended_for_type(&mime);
             if !apps.is_empty() {
+                let default_id = gio::AppInfo::default_for_type(&mime, false)
+                    .and_then(|d| d.id().map(|s| s.to_string()));
                 menu.append(&Separator::new(Orientation::Horizontal));
                 let hdr = Label::new(Some("Open With"));
                 hdr.add_css_class("typer-muted");
@@ -1432,29 +2355,76 @@ fn show_item_context_popover(
                 menu.append(&hdr);
 
                 for app in apps.into_iter().take(4) {
+                    let row = GtkBox::new(Orientation::Horizontal, 6);
+                    let app_name = app.name().to_string();
+                    let app_id = app.id().map(|s| s.to_string());
+                    let is_default = default_id.is_some() && app_id == default_id;
+
+                    let launch_btn = Button::new();
+                    launch_btn.add_css_class("flat");
+                    launch_btn.set_hexpand(true);
+                    let launch_lbl = Label::new(Some(&app_name));
+                    launch_lbl.set_halign(Align::Start);
+                    launch_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                    launch_btn.set_child(Some(&launch_lbl));
+
                     let fp = entry.path.clone();
                     let er_app = cb.on_error.clone();
-                    let app_name = app.name().to_string();
                     let app_name_cl = app_name.clone();
-                    append_menu_row(
-                        &pop,
-                        &menu,
-                        &app_name,
-                        None,
-                        Box::new(move || {
-                            let file = gio::File::for_path(&fp);
-                            if let Err(e) = app.launch(&[file], gio::AppLaunchContext::NONE) {
-                                er_app(format!("Open With {} Failed", app_name_cl), e.to_string());
+                    let app_launch = app.clone();
+                    let pop_launch = pop.clone();
+                    launch_btn.connect_clicked(move |_| {
+                        pop_launch.popdown();
+                        let file = gio::File::for_path(&fp);
+                        if let Err(e) = app_launch.launch(&[file], gio::AppLaunchContext::NONE) {
+                            er_app(format!("Open With {} Failed", app_name_cl), e.to_string());
+                        }
+                    });
+                    row.append(&launch_btn);
+
+                    if is_default {
+                        let def_lbl = Label::new(Some("Default"));
+                        def_lbl.add_css_class("typer-muted");
+                        def_lbl.set_margin_end(8);
+                        row.append(&def_lbl);
+                    } else {
+                        let set_btn = Button::with_label("Set default");
+                        set_btn.add_css_class("flat");
+                        set_btn.add_css_class("typer-muted");
+                        set_btn.set_tooltip_text(Some(&format!(
+                            "Set {} as the default app for {}",
+                            app_name, mime
+                        )));
+                        let app_def = app.clone();
+                        let mime_def = mime.clone();
+                        let name_def = app_name.clone();
+                        let st_def = cb.on_status.clone();
+                        let er_def = cb.on_error.clone();
+                        let pop_def = pop.clone();
+                        set_btn.connect_clicked(move |_| {
+                            pop_def.popdown();
+                            match app_def.set_as_default_for_type(&mime_def) {
+                                Ok(()) => st_def(format!(
+                                    "Set {} as default for {}",
+                                    name_def, mime_def
+                                )),
+                                Err(e) => er_def(
+                                    "Set Default Failed".into(),
+                                    format!("{}: {}", name_def, e),
+                                ),
                             }
-                        }),
-                    );
+                        });
+                        row.append(&set_btn);
+                    }
+
+                    menu.append(&row);
                 }
             }
         }
 
         menu.append(&Separator::new(Orientation::Horizontal));
 
-        let xp = entry.path.clone();
+        let xp = vec![entry.path.clone()];
         let xcb = cb.on_cut.clone();
         append_menu_row(
             &pop,
@@ -1464,7 +2434,7 @@ fn show_item_context_popover(
             Box::new(move || xcb(xp.clone())),
         );
 
-        let cp = entry.path.clone();
+        let cp = vec![entry.path.clone()];
         let ccb = cb.on_copy.clone();
         append_menu_row(
             &pop,
@@ -1502,46 +2472,51 @@ fn show_item_context_popover(
         menu.append(&Separator::new(Orientation::Horizontal));
 
         if !entry.is_archive() {
-            let cz_p = entry.path.clone();
-            let dir_cz = current_dir.to_path_buf();
-            let nav_cz = cb.on_navigate.clone();
-            let st_cz = cb.on_status.clone();
-            let er_cz = cb.on_error.clone();
-            append_menu_row(
-                &pop,
-                &menu,
-                "Compress to .tar.gz",
-                None,
-                Box::new(move || {
-                    let fname = cz_p
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_string();
-                    st_cz(format!("Compressing {}…", fname));
-                    let src_work = cz_p.clone();
-                    let nav_done = nav_cz.clone();
-                    let dir_done = dir_cz.clone();
-                    let st_done = st_cz.clone();
-                    let er_done = er_cz.clone();
-                    kdeconnect::run_async(
-                        move || vfs::compress_entry(&src_work, false),
-                        move |res| match res {
-                            Ok(out) => {
-                                nav_done(dir_done);
-                                st_done(format!(
-                                    "Created {}",
-                                    out.file_name().unwrap_or_default().to_string_lossy()
-                                ));
-                            }
-                            Err(e) => {
-                                st_done("Ready".into());
-                                er_done("Compress Failed".into(), e.to_string());
-                            }
-                        },
-                    );
-                }),
-            );
+            for (fmt_label, use_zip) in [
+                ("Compress to .tar.gz", false),
+                ("Compress to .zip", true),
+            ] {
+                let cz_p = entry.path.clone();
+                let dir_cz = current_dir.to_path_buf();
+                let nav_cz = cb.on_navigate.clone();
+                let st_cz = cb.on_status.clone();
+                let er_cz = cb.on_error.clone();
+                append_menu_row(
+                    &pop,
+                    &menu,
+                    fmt_label,
+                    None,
+                    Box::new(move || {
+                        let fname = cz_p
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_string();
+                        st_cz(format!("Compressing {}…", fname));
+                        let src_work = cz_p.clone();
+                        let nav_done = nav_cz.clone();
+                        let dir_done = dir_cz.clone();
+                        let st_done = st_cz.clone();
+                        let er_done = er_cz.clone();
+                        kdeconnect::run_async(
+                            move || vfs::compress_entry(&src_work, use_zip),
+                            move |res| match res {
+                                Ok(out) => {
+                                    nav_done(dir_done);
+                                    st_done(format!(
+                                        "Created {}",
+                                        out.file_name().unwrap_or_default().to_string_lossy()
+                                    ));
+                                }
+                                Err(e) => {
+                                    st_done("Ready".into());
+                                    er_done("Compress Failed".into(), e.to_string());
+                                }
+                            },
+                        );
+                    }),
+                );
+            }
         }
 
         let rnp = entry.path.clone();
@@ -1554,7 +2529,7 @@ fn show_item_context_popover(
             Box::new(move || rncb(rnp.clone())),
         );
 
-        let tp = entry.path.clone();
+        let tp = vec![entry.path.clone()];
         let tcb = cb.on_trash.clone();
         append_menu_row(
             &pop,
@@ -1698,6 +2673,24 @@ fn show_bg_context_popover(
                 }),
             );
         }
+
+        let pw_svp = pane_weak.clone();
+        let svp_cb = cb.on_save_folder_props.clone();
+        append_menu_row(
+            &pop,
+            &menu,
+            "Save View Properties for This Folder",
+            None,
+            Box::new(move || {
+                if let Some(p) = pw_svp.upgrade() {
+                    let (dir, vm, hid, sf, sd) = {
+                        let st = p.state.borrow();
+                        (st.path.clone(), st.view_mode, st.show_hidden, st.sort_field, st.sort_dir)
+                    };
+                    svp_cb(dir, vm, hid, sf, sd);
+                }
+            }),
+        );
 
         menu.append(&Separator::new(Orientation::Horizontal));
     } else {

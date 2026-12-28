@@ -1,8 +1,12 @@
 pub mod breadcrumb;
+pub mod bulk_rename_dialog;
 pub mod dialogs;
 pub mod file_pane;
+pub mod home_view;
 pub mod icons;
 pub mod info_panel;
+pub mod search_dialog;
 pub mod sidebar;
 pub mod terminal;
+pub mod transfer_dialog;
 pub mod window;

@@ -6,6 +6,7 @@ use gtk4::{
     Align, Box as GtkBox, Button, Image, Label, Orientation, Picture, ScrolledWindow, Separator,
 };
 
+use crate::app_config::DateFormat;
 use crate::kdeconnect::{self, KdeDevice};
 use crate::ui::icons::icon_name_for;
 use crate::vfs::{self, FileEntry};
@@ -65,10 +66,15 @@ impl InfoPanel {
         self.body.append(&lbl);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn show_entry(
         &self,
         entry: &FileEntry,
         devices: &[KdeDevice],
+        preview_images: bool,
+        preview_text: bool,
+        use_si_units: bool,
+        date_format: DateFormat,
         on_open: Rc<dyn Fn(PathBuf)>,
         on_trash: Rc<dyn Fn(PathBuf)>,
         on_status: Rc<dyn Fn(String)>,
@@ -76,18 +82,26 @@ impl InfoPanel {
     ) {
         self.clear();
 
-        if entry.is_image() {
+        if preview_images && entry.is_image() {
             let pic = Picture::for_filename(&entry.path);
             pic.set_can_shrink(true);
             pic.set_height_request(150);
             self.body.append(&pic);
-        } else if let Some(preview) = vfs::read_preview_text(&entry.path, 600) {
-            let pre = Label::new(Some(&preview));
-            pre.set_wrap(true);
-            pre.set_halign(Align::Start);
-            pre.add_css_class("typer-mono");
-            pre.set_max_width_chars(32);
-            self.body.append(&pre);
+        } else if preview_text {
+            if let Some(preview) = vfs::read_preview_text(&entry.path, 600) {
+                let pre = Label::new(Some(&preview));
+                pre.set_wrap(true);
+                pre.set_halign(Align::Start);
+                pre.add_css_class("typer-mono");
+                pre.set_max_width_chars(32);
+                self.body.append(&pre);
+            } else {
+                let img = Image::from_icon_name(icon_name_for(entry));
+                img.set_pixel_size(56);
+                img.set_margin_top(12);
+                img.set_margin_bottom(8);
+                self.body.append(&img);
+            }
         } else {
             let img = Image::from_icon_name(icon_name_for(entry));
             img.set_pixel_size(56);
@@ -110,12 +124,13 @@ impl InfoPanel {
 
         let size_val = if entry.is_dir {
             let (count, total) = vfs::compute_folder_stats(&entry.path);
-            format!("{} items · {}", count, vfs::format_bytes(total))
+            format!("{} items · {}", count, vfs::format_bytes_with(total, use_si_units))
         } else {
-            vfs::format_bytes(entry.size)
+            vfs::format_bytes_with(entry.size, use_si_units)
         };
+        let rel_date = date_format == DateFormat::Relative;
         self.add_meta_row("Size", &size_val);
-        self.add_meta_row("Modified", &vfs::format_date(entry.modified_secs));
+        self.add_meta_row("Modified", &vfs::format_date_with(entry.modified_secs, rel_date));
         self.add_meta_row(
             "Permissions",
             &vfs::format_permissions(entry.mode, entry.is_dir),

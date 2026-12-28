@@ -80,12 +80,24 @@ pub fn ping_device_async<C: FnOnce(Result<()>) + 'static>(dev: KdeDevice, on_don
     run_async(move || ping_device(&dev), on_done);
 }
 
+pub fn ring_device_async<C: FnOnce(Result<()>) + 'static>(dev: KdeDevice, on_done: C) {
+    run_async(move || ring_device(&dev), on_done);
+}
+
 pub fn share_file_async<C: FnOnce(Result<()>) + 'static>(
     dev: KdeDevice,
     path: PathBuf,
     on_done: C,
 ) {
     run_async(move || share_file(&dev, &path), on_done);
+}
+
+pub fn share_files_async<C: FnOnce(Result<()>) + 'static>(
+    dev: KdeDevice,
+    paths: Vec<PathBuf>,
+    on_done: C,
+) {
+    run_async(move || share_files(&dev, &paths), on_done);
 }
 
 /// Queries paired/connected devices from Valent (`ca.andyholmes.Valent`) and
@@ -400,6 +412,45 @@ pub fn ping_device(dev: &KdeDevice) -> Result<()> {
     }
 }
 
+/// Rings a connected phone/device ("Find My Device") via Valent or KDE Connect.
+pub fn ring_device(dev: &KdeDevice) -> Result<()> {
+    match dev.backend {
+        DeviceBackend::Valent => {
+            let conn =
+                Connection::session().map_err(|e| TypeRError::KdeConnect(e.to_string()))?;
+            let actions = list_valent_actions(&conn, &dev.object_path);
+            let action = if actions.iter().any(|a| a == "ring.ring") {
+                "ring.ring"
+            } else if actions.iter().any(|a| a == "findmyphone.ring") {
+                "findmyphone.ring"
+            } else {
+                "ring.ring"
+            };
+            activate_valent_action(&dev.object_path, action, Vec::new())
+        }
+        DeviceBackend::KdeConnect => {
+            if let Ok(conn) = Connection::session() {
+                let ring_path = format!("{}/findmyphone", dev.object_path);
+                let res = conn.call_method(
+                    Some(KDE_SERVICE),
+                    ring_path.as_str(),
+                    Some("org.kde.kdeconnect.device.findmyphone"),
+                    "ring",
+                    &(),
+                );
+                if res.is_ok() {
+                    return Ok(());
+                }
+            }
+            Command::new("kdeconnect-cli")
+                .args(["-d", &dev.id, "--ring"])
+                .status()
+                .map_err(|e| TypeRError::KdeConnect(e.to_string()))?;
+            Ok(())
+        }
+    }
+}
+
 pub fn mount_sftp(dev: &KdeDevice) -> Result<PathBuf> {
     match dev.backend {
         DeviceBackend::Valent => {
@@ -497,36 +548,75 @@ pub fn unmount_sftp(dev: &KdeDevice) -> Result<()> {
 }
 
 pub fn share_file(dev: &KdeDevice, file_path: &Path) -> Result<()> {
-    let uri = gio::File::for_path(file_path).uri().to_string();
+    share_files(dev, &[file_path.to_path_buf()])
+}
+
+pub fn share_files(dev: &KdeDevice, paths: &[PathBuf]) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let uris: Vec<String> = paths
+        .iter()
+        .map(|p| gio::File::for_path(p).uri().to_string())
+        .collect();
     match dev.backend {
         DeviceBackend::Valent => {
-            let uri_list = vec![uri.clone()];
-            if activate_valent_action(&dev.object_path, "share.uris", vec![Value::from(uri_list)])
-                .is_ok()
+            if activate_valent_action(
+                &dev.object_path,
+                "share.uris",
+                vec![Value::from(uris.clone())],
+            )
+            .is_ok()
             {
                 return Ok(());
             }
-            activate_valent_action(&dev.object_path, "share.uri", vec![Value::from(uri)])
+            for uri in uris {
+                activate_valent_action(&dev.object_path, "share.uri", vec![Value::from(uri)])?;
+            }
+            Ok(())
         }
         DeviceBackend::KdeConnect => {
+            let mut last_err: Option<TypeRError> = None;
+            let mut sent = 0usize;
             if let Ok(conn) = Connection::session() {
                 let share_path = format!("{}/share", dev.object_path);
-                let res = conn.call_method(
-                    Some(KDE_SERVICE),
-                    share_path.as_str(),
-                    Some("org.kde.kdeconnect.device.share"),
-                    "shareUrl",
-                    &(uri.as_str(),),
-                );
-                if res.is_ok() {
+                let mut dbus_ok = true;
+                for uri in &uris {
+                    let res = conn.call_method(
+                        Some(KDE_SERVICE),
+                        share_path.as_str(),
+                        Some("org.kde.kdeconnect.device.share"),
+                        "shareUrl",
+                        &(uri.as_str(),),
+                    );
+                    if res.is_ok() {
+                        sent += 1;
+                    } else {
+                        dbus_ok = false;
+                        break;
+                    }
+                }
+                if dbus_ok && sent == uris.len() {
                     return Ok(());
                 }
             }
-            Command::new("kdeconnect-cli")
-                .args(["-d", &dev.id, "--share", &file_path.to_string_lossy()])
-                .status()
-                .map_err(|e| TypeRError::KdeConnect(e.to_string()))?;
-            Ok(())
+            for path in paths {
+                let st = Command::new("kdeconnect-cli")
+                    .args(["-d", &dev.id, "--share", &path.to_string_lossy()])
+                    .status()
+                    .map_err(|e| TypeRError::KdeConnect(e.to_string()))?;
+                if !st.success() {
+                    last_err = Some(TypeRError::KdeConnect(format!(
+                        "kdeconnect-cli exited with {}",
+                        st
+                    )));
+                }
+            }
+            if let Some(e) = last_err {
+                Err(e)
+            } else {
+                Ok(())
+            }
         }
     }
 }

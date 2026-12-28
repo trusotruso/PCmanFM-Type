@@ -24,6 +24,7 @@ pub fn open_connect_dialog(parent: &ApplicationWindow, on_connect_uri: Rc<dyn Fn
         .title("Connect to Server")
         .default_width(400)
         .build();
+    win.add_css_class("typer-window");
 
     let body = GtkBox::new(Orientation::Vertical, 12);
     body.set_margin_start(16);
