@@ -598,30 +598,55 @@ dropdown popover listview > row:selected {{
 
 .typer-row {{
     padding: {row_pad}px 5px;
-    border-radius: 2px;
+    border-radius: 3px;
+    background-color: transparent;
+    transition: background-color 140ms ease, color 120ms ease;
 }}
 
 .typer-icon-cell {{
     padding: 5px 4px;
-    border-radius: 2px;
+    border-radius: 4px;
+    background-color: transparent;
 }}
 
 .typer-window flowboxchild {{
     padding: 2px;
     margin: 0px;
-    border-radius: 2px;
+    border-radius: 5px;
+    background-color: transparent;
+    transition: background-color 140ms ease, outline-color 140ms ease, box-shadow 140ms ease;
 }}
 
 .typer-window list.typer-list > row {{
     padding: 1px 4px;
     margin: 0px;
     min-height: 24px;
+    border-radius: 4px;
+    background-color: transparent;
+    transition: background-color 140ms ease;
 }}
 
-.typer-row:hover,
-.typer-icon-cell:hover,
-.typer-window flowboxchild:hover {{
-    background-color: alpha(@theme_fg_color, 0.06);
+.typer-window button {{
+    transition: background-color 130ms ease, border-color 130ms ease, color 120ms ease, opacity 130ms ease;
+}}
+
+.typer-window flowboxchild:hover,
+.typer-window list.typer-list > row:hover {{
+    background-color: alpha(@theme_fg_color, 0.07);
+}}
+
+.typer-window flowboxchild:hover .typer-icon-cell,
+.typer-window flowboxchild:selected .typer-icon-cell,
+.typer-window flowboxchild:hover .typer-row,
+.typer-window flowboxchild:selected .typer-row,
+.typer-window list.typer-list > row:hover .typer-row,
+.typer-window list.typer-list > row:selected .typer-row {{
+    background-color: transparent;
+}}
+
+.typer-window flowboxchild:active,
+.typer-window list.typer-list > row:active {{
+    background-color: alpha({accent}, 0.16);
 }}
 
 .typer-row:selected,
@@ -658,6 +683,7 @@ dropdown popover listview > row:selected {{
     border: 1px solid alpha(@borders, 0.70);
     border-radius: 4px;
     padding: 6px 8px;
+    transition: background-color 140ms ease, border-color 140ms ease;
 }}
 
 .typer-home-card:hover {{
@@ -668,6 +694,7 @@ dropdown popover listview > row:selected {{
 .typer-home-file-row {{
     border-radius: 3px;
     padding: 1px 2px;
+    transition: background-color 130ms ease;
 }}
 
 .typer-home-file-row:hover {{
@@ -685,12 +712,17 @@ dropdown popover listview > row:selected {{
     background-color: {accent};
     min-height: 4px;
     border-radius: 2px;
+    transition: background-color 160ms ease;
 }}
 
 .typer-sidebar-compact button.flat {{
     padding: 4px;
-    min-width: 30px;
-    min-height: 28px;
+    min-width: 34px;
+    min-height: 30px;
+}}
+
+.typer-sidebar-compact button.flat:hover {{
+    background-color: alpha(@theme_fg_color, 0.08);
 }}
 
 .typer-jump-badge {{
@@ -700,6 +732,7 @@ dropdown popover listview > row:selected {{
     padding: 4px 10px;
     font-family: monospace;
     font-size: 11.5px;
+    transition: opacity 120ms ease;
 }}
 
 .typer-muted {{

@@ -496,6 +496,8 @@ pub fn build_main_window_with_state(
     let tab_stack = Stack::new();
     tab_stack.set_hexpand(true);
     tab_stack.set_vexpand(true);
+    tab_stack.set_transition_type(gtk4::StackTransitionType::Crossfade);
+    tab_stack.set_transition_duration(120);
 
     center_col.append(&tab_bar);
     center_col.append(&tab_stack);

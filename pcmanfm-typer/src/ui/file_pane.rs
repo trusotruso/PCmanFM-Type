@@ -236,6 +236,8 @@ impl FilePane {
         let content_stack = Stack::new();
         content_stack.set_vexpand(true);
         content_stack.set_hexpand(true);
+        content_stack.set_transition_type(gtk4::StackTransitionType::Crossfade);
+        content_stack.set_transition_duration(140);
         content_stack.add_named(&overlay, Some("files"));
         content_stack.add_named(&home_view.root, Some("home"));
         content_stack.set_visible_child_name("files");

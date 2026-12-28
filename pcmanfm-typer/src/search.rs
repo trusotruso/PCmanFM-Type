@@ -3,23 +3,27 @@
 //! expansion, natural-language recency/size intents, trigram fuzzy matching, and optional
 //! text-content snippet indexing — with zero external API keys or extra crates.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_SCANNED_ENTRIES: usize = 30_000;
 const MAX_RESULTS: usize = 200;
 const MAX_CONTENT_BYTES: u64 = 256 * 1024;
+const MAX_VISUAL_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_VISUAL_DECODES: usize = 800;
+const MAX_VISUAL_CACHE: usize = 2_000;
 const MAX_DEPTH: usize = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchMode {
     Semantic,
+    Visual,
     ExactName,
 }
 
@@ -30,6 +34,7 @@ pub struct SearchOptions {
     pub mode: SearchMode,
     pub include_hidden: bool,
     pub include_contents: bool,
+    pub reference_image: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -42,6 +47,7 @@ pub struct SearchResult {
     pub score: u32,
     pub reasons: Vec<&'static str>,
     pub snippet: Option<String>,
+    pub image_dims: Option<(u32, u32)>,
 }
 
 pub enum SearchEvent {
@@ -193,6 +199,106 @@ enum SizeIntent {
     Large,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AspectIntent {
+    Landscape,
+    Portrait,
+    Square,
+    Panoramic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResIntent {
+    HighRes,
+    SmallIcon,
+}
+
+struct VisualQuery {
+    hue_bins: Vec<usize>, // indices into 12-bin hue histogram
+    want_dark: bool,
+    want_bright: bool,
+    want_gray: bool,
+    want_vibrant: bool,
+    want_warm_brown: bool,
+    want_alpha: bool,
+    aspect: Option<AspectIntent>,
+    res: Option<ResIntent>,
+}
+
+impl VisualQuery {
+    fn from_tokens(tokens: &[String]) -> Self {
+        let mut q = Self {
+            hue_bins: Vec::new(),
+            want_dark: false,
+            want_bright: false,
+            want_gray: false,
+            want_vibrant: false,
+            want_warm_brown: false,
+            want_alpha: false,
+            aspect: None,
+            res: None,
+        };
+        let add_bins = |list: &mut Vec<usize>, bins: &[usize]| {
+            for &b in bins {
+                if !list.contains(&b) {
+                    list.push(b);
+                }
+            }
+        };
+        for tok in tokens {
+            match tok.as_str() {
+                "red" | "crimson" | "scarlet" | "maroon" => add_bins(&mut q.hue_bins, &[0, 11]),
+                "orange" | "amber" | "coral" | "peach" => add_bins(&mut q.hue_bins, &[1]),
+                "yellow" | "gold" | "golden" | "lemon" => add_bins(&mut q.hue_bins, &[2]),
+                "lime" | "chartreuse" => add_bins(&mut q.hue_bins, &[3]),
+                "green" | "emerald" | "forest" | "mint" => add_bins(&mut q.hue_bins, &[3, 4, 5]),
+                "cyan" | "teal" | "aqua" | "turquoise" => add_bins(&mut q.hue_bins, &[5, 6]),
+                "blue" | "navy" | "sky" | "azure" | "cobalt" => add_bins(&mut q.hue_bins, &[6, 7, 8]),
+                "purple" | "violet" | "indigo" | "lavender" => add_bins(&mut q.hue_bins, &[8, 9]),
+                "pink" | "magenta" | "rose" | "fuchsia" => add_bins(&mut q.hue_bins, &[10, 11]),
+                "brown" | "bronze" | "tan" | "beige" => q.want_warm_brown = true,
+                "black" | "dark" | "night" | "moody" | "shadow" => q.want_dark = true,
+                "white" | "bright" | "light" | "sunny" | "pale" => q.want_bright = true,
+                "gray" | "grey" | "monochrome" | "grayscale" | "bw" | "muted" => q.want_gray = true,
+                "vibrant" | "colorful" | "saturated" | "neon" | "vivid" => q.want_vibrant = true,
+                "transparent" | "alpha" | "cutout" => q.want_alpha = true,
+                "landscape" | "wide" | "widescreen" | "horizontal" | "wallpaper" | "desktop" => {
+                    q.aspect = Some(AspectIntent::Landscape);
+                }
+                "portrait" | "vertical" | "tall" | "mobile" | "phone" => {
+                    q.aspect = Some(AspectIntent::Portrait);
+                }
+                "square" | "avatar" | "pfp" => {
+                    q.aspect = Some(AspectIntent::Square);
+                }
+                "panoramic" | "panorama" | "ultrawide" | "banner" => {
+                    q.aspect = Some(AspectIntent::Panoramic);
+                }
+                "hd" | "fhd" | "4k" | "uhd" | "highres" | "hires" => {
+                    q.res = Some(ResIntent::HighRes);
+                }
+                "icon" | "favicon" | "thumbnail" | "emoji" | "sticker" => {
+                    q.res = Some(ResIntent::SmallIcon);
+                }
+                _ => {}
+            }
+        }
+        q
+    }
+
+    fn is_active(&self) -> bool {
+        !self.hue_bins.is_empty()
+            || self.want_dark
+            || self.want_bright
+            || self.want_gray
+            || self.want_vibrant
+            || self.want_warm_brown
+            || self.want_alpha
+            || self.aspect.is_some()
+            || self.res.is_some()
+    }
+}
+
 struct ParsedQuery {
     raw_lower: String,
     tokens: Vec<String>,
@@ -201,6 +307,7 @@ struct ParsedQuery {
     expanded_exts: HashSet<String>,
     time_intent: Option<TimeIntent>,
     size_intent: Option<SizeIntent>,
+    visual: VisualQuery,
     now_secs: i64,
 }
 
@@ -285,6 +392,7 @@ impl ParsedQuery {
             }
         }
 
+        let visual = VisualQuery::from_tokens(&tokens);
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
@@ -298,12 +406,16 @@ impl ParsedQuery {
             expanded_exts,
             time_intent,
             size_intent,
+            visual,
             now_secs,
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.tokens.is_empty() && self.time_intent.is_none() && self.size_intent.is_none()
+        self.tokens.is_empty()
+            && self.time_intent.is_none()
+            && self.size_intent.is_none()
+            && !self.visual.is_active()
     }
 }
 
@@ -314,7 +426,22 @@ pub fn spawn_search(
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let parsed = ParsedQuery::parse(&opts.query);
-        if parsed.is_empty() {
+        let ref_sig = opts.reference_image.as_deref().and_then(|p| {
+            let meta = fs::metadata(p).ok()?;
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            get_or_compute_visual_sig(p, meta.len(), mtime)
+        });
+        let ref_canon = opts
+            .reference_image
+            .as_deref()
+            .and_then(|p| fs::canonicalize(p).ok());
+
+        if parsed.is_empty() && ref_sig.is_none() && opts.mode != SearchMode::Visual {
             let _ = tx.send(SearchEvent::Done {
                 scanned: 0,
                 cancelled: false,
@@ -325,6 +452,7 @@ pub fn spawn_search(
 
         let mut stack: Vec<(PathBuf, usize)> = vec![(opts.root.clone(), 0)];
         let mut scanned = 0usize;
+        let mut visual_decodes = 0usize;
         let mut results: Vec<SearchResult> = Vec::new();
         let mut last_report = 0usize;
 
@@ -393,6 +521,9 @@ pub fn spawn_search(
                     modified_secs,
                     &opts,
                     &parsed,
+                    ref_sig.as_ref(),
+                    ref_canon.as_deref(),
+                    &mut visual_decodes,
                 ) {
                     results.push(res);
                 }
@@ -439,6 +570,9 @@ fn score_entry(
     modified_secs: i64,
     opts: &SearchOptions,
     q: &ParsedQuery,
+    ref_sig: Option<&VisualSignature>,
+    ref_canon: Option<&Path>,
+    visual_decodes: &mut usize,
 ) -> Option<SearchResult> {
     let name_lower = name.to_lowercase();
 
@@ -462,6 +596,7 @@ fn score_entry(
             score,
             reasons: vec!["name"],
             snippet: None,
+            image_dims: None,
         });
     }
 
@@ -477,6 +612,103 @@ fn score_entry(
             .map(|e| e.to_lowercase())
             .unwrap_or_default()
     };
+
+    // Dedicated Visual Search mode (images only; skips tokenization & text-content reading)
+    if opts.mode == SearchMode::Visual {
+        if is_dir || !is_visual_image(&ext) || size == 0 || size > MAX_VISUAL_BYTES {
+            return None;
+        }
+        if let Some(rc) = ref_canon {
+            if let Ok(pc) = fs::canonicalize(path) {
+                if pc == rc {
+                    return None;
+                }
+            }
+        }
+        // Apply time/size filters before decoding image pixels
+        let age_secs = q.now_secs.saturating_sub(modified_secs);
+        let mut vreasons: Vec<&'static str> = Vec::new();
+        if let Some(ti) = q.time_intent {
+            let time_ok = match ti {
+                TimeIntent::Today => age_secs <= 86_400,
+                TimeIntent::Yesterday => (86_400..=172_800).contains(&age_secs),
+                TimeIntent::Week => age_secs <= 7 * 86_400,
+                TimeIntent::Month => age_secs <= 30 * 86_400,
+                TimeIntent::Recent => age_secs <= 14 * 86_400,
+            };
+            if !time_ok {
+                return None;
+            }
+            push_reason(&mut vreasons, "recent");
+        }
+        if let Some(si) = q.size_intent {
+            let size_ok = match si {
+                SizeIntent::Empty => size == 0,
+                SizeIntent::Small => size > 0 && size <= 64 * 1024,
+                SizeIntent::Large => size >= 10 * 1024 * 1024,
+            };
+            if !size_ok {
+                return None;
+            }
+            push_reason(&mut vreasons, "size");
+        }
+
+        if *visual_decodes >= MAX_VISUAL_DECODES {
+            return None;
+        }
+        *visual_decodes += 1;
+        let sig = get_or_compute_visual_sig(path, size, modified_secs)?;
+        let image_dims = sig.dims;
+
+        let mut vscore = 0.0f64;
+
+        if let Some(rs) = ref_sig {
+            let sim = compare_visual_sigs(rs, &sig, &mut vreasons);
+            vscore += sim * 100.0;
+            if sim < 0.42 && !q.visual.is_active() {
+                return None;
+            }
+        }
+
+        if q.visual.is_active() {
+            let attr_score = score_visual_attributes(&sig, &q.visual, &mut vreasons);
+            if ref_sig.is_some() {
+                vscore = vscore * 0.7 + attr_score * 0.3;
+            } else {
+                vscore += attr_score;
+            }
+        }
+
+        // Light bonus when filename also matches query tokens (e.g., "dark blue wallpaper")
+        for tok in &q.tokens {
+            if name_lower.contains(tok.as_str()) {
+                vscore += 12.0;
+                push_reason(&mut vreasons, "name");
+            }
+        }
+
+        // If user opened Visual mode with neither a reference image nor query filters, list all images
+        if ref_sig.is_none() && !q.visual.is_active() && q.tokens.is_empty() {
+            vscore = 60.0;
+            push_reason(&mut vreasons, "image");
+        }
+
+        if vscore < 22.0 {
+            return None;
+        }
+
+        return Some(SearchResult {
+            path: path.to_path_buf(),
+            name: name.to_string(),
+            is_dir: false,
+            size,
+            modified_secs,
+            score: (vscore.round() as u32).clamp(1, 100),
+            reasons: vreasons,
+            snippet: None,
+            image_dims,
+        });
+    }
 
     let rel_parent = path
         .parent()
@@ -625,6 +857,31 @@ fn score_entry(
         push_reason(&mut reasons, "size");
     }
 
+    let mut image_dims: Option<(u32, u32)> = None;
+
+    // In Semantic mode, also boost images matching visual color/orientation/style cues
+    if (q.visual.is_active() || ref_sig.is_some())
+        && !is_dir
+        && is_visual_image(&ext)
+        && size > 0
+        && size <= MAX_VISUAL_BYTES
+        && *visual_decodes < MAX_VISUAL_DECODES
+    {
+        *visual_decodes += 1;
+        if let Some(sig) = get_or_compute_visual_sig(path, size, modified_secs) {
+            image_dims = sig.dims;
+            if let Some(rs) = ref_sig {
+                let sim = compare_visual_sigs(rs, &sig, &mut reasons);
+                if sim >= 0.48 {
+                    score += sim * 70.0;
+                }
+            }
+            if q.visual.is_active() {
+                score += score_visual_attributes(&sig, &q.visual, &mut reasons);
+            }
+        }
+    }
+
     if score < 12.0 {
         return None;
     }
@@ -640,6 +897,7 @@ fn score_entry(
         score: display_score,
         reasons,
         snippet,
+        image_dims,
     })
 }
 
@@ -814,4 +1072,399 @@ fn char_trigrams(s: &str) -> HashSet<String> {
         set.insert(t);
     }
     set
+}
+
+#[derive(Clone)]
+struct VisualSignature {
+    dhash: u64,
+    hue_hist: [f32; 12],
+    dark_frac: f32,
+    light_frac: f32,
+    gray_frac: f32,
+    warm_brown_frac: f32,
+    avg_sat: f32,
+    avg_lum: f32,
+    has_alpha: bool,
+    aspect: f32,
+    dims: Option<(u32, u32)>,
+}
+
+fn visual_cache() -> &'static Mutex<HashMap<(PathBuf, u64, i64), VisualSignature>> {
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, u64, i64), VisualSignature>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn is_visual_image(ext: &str) -> bool {
+    matches!(
+        ext,
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tiff" | "tif" | "avif"
+    )
+}
+
+fn get_or_compute_visual_sig(
+    path: &Path,
+    size: u64,
+    modified_secs: i64,
+) -> Option<VisualSignature> {
+    let key = (path.to_path_buf(), size, modified_secs);
+    if let Ok(guard) = visual_cache().lock() {
+        if let Some(sig) = guard.get(&key) {
+            return Some(sig.clone());
+        }
+    }
+    let sig = compute_visual_signature(path)?;
+    if let Ok(mut guard) = visual_cache().lock() {
+        if guard.len() >= MAX_VISUAL_CACHE {
+            guard.clear();
+        }
+        guard.insert(key, sig.clone());
+    }
+    Some(sig)
+}
+
+fn compute_visual_signature(path: &Path) -> Option<VisualSignature> {
+    let dims = read_image_dims(path);
+    let pb = gdk4::gdk_pixbuf::Pixbuf::from_file_at_scale(path, 32, 32, false).ok()?;
+    let w = pb.width() as usize;
+    let h = pb.height() as usize;
+    let n_ch = pb.n_channels() as usize;
+    let stride = pb.rowstride() as usize;
+    if w == 0 || h == 0 || n_ch < 3 {
+        return None;
+    }
+    let has_alpha_ch = pb.has_alpha() && n_ch >= 4;
+
+    let mut hue_hist = [0.0f32; 12];
+    let mut dark_cnt = 0.0f32;
+    let mut light_cnt = 0.0f32;
+    let mut gray_cnt = 0.0f32;
+    let mut brown_cnt = 0.0f32;
+    let mut sat_sum = 0.0f32;
+    let mut lum_sum = 0.0f32;
+    let mut total_px = 0.0f32;
+    let mut found_alpha = false;
+
+    // 9×8 grayscale grid for 64-bit perceptual difference hash (dHash)
+    let mut grid = [0.0f32; 72];
+    let mut grid_w = [0.0f32; 72];
+
+    {
+        let pixels = unsafe { pb.pixels() };
+        for y in 0..h {
+            let row_off = y * stride;
+            for x in 0..w {
+                let off = row_off + x * n_ch;
+                if off + 2 >= pixels.len() {
+                    continue;
+                }
+                let r = pixels[off] as f32 / 255.0;
+                let g = pixels[off + 1] as f32 / 255.0;
+                let b = pixels[off + 2] as f32 / 255.0;
+                if has_alpha_ch && off + 3 < pixels.len() {
+                    let a = pixels[off + 3];
+                    if a < 245 {
+                        found_alpha = true;
+                    }
+                    if a < 24 {
+                        continue;
+                    }
+                }
+                let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+                let max_c = r.max(g).max(b);
+                let min_c = r.min(g).min(b);
+                let delta = max_c - min_c;
+                let sat = if max_c > 0.001 { delta / max_c } else { 0.0 };
+
+                total_px += 1.0;
+                lum_sum += lum;
+                sat_sum += sat;
+
+                if lum < 0.24 {
+                    dark_cnt += 1.0;
+                } else if lum > 0.78 && sat < 0.25 {
+                    light_cnt += 1.0;
+                }
+                if sat < 0.16 {
+                    gray_cnt += 1.0;
+                } else {
+                    let hue_deg = if delta < 0.001 {
+                        0.0
+                    } else if (max_c - r).abs() < 0.001 {
+                        60.0 * (((g - b) / delta).rem_euclid(6.0))
+                    } else if (max_c - g).abs() < 0.001 {
+                        60.0 * (((b - r) / delta) + 2.0)
+                    } else {
+                        60.0 * (((r - g) / delta) + 4.0)
+                    };
+                    let bin = ((hue_deg / 30.0).floor() as usize).min(11);
+                    hue_hist[bin] += sat;
+                    if (15.0..=50.0).contains(&hue_deg) && (0.18..=0.58).contains(&lum) && sat >= 0.25
+                    {
+                        brown_cnt += 1.0;
+                    }
+                }
+
+                let gx = (x * 9 / w).min(8);
+                let gy = (y * 8 / h).min(7);
+                let gi = gy * 9 + gx;
+                grid[gi] += lum;
+                grid_w[gi] += 1.0;
+            }
+        }
+    }
+
+    if total_px < 1.0 {
+        return None;
+    }
+
+    let hist_sum: f32 = hue_hist.iter().sum();
+    if hist_sum > 0.001 {
+        for b in &mut hue_hist {
+            *b /= hist_sum;
+        }
+    }
+
+    let mut dhash = 0u64;
+    let mut bit = 0u32;
+    for gy in 0..8 {
+        for gx in 0..8 {
+            let l_idx = gy * 9 + gx;
+            let r_idx = l_idx + 1;
+            let lv = if grid_w[l_idx] > 0.0 {
+                grid[l_idx] / grid_w[l_idx]
+            } else {
+                0.0
+            };
+            let rv = if grid_w[r_idx] > 0.0 {
+                grid[r_idx] / grid_w[r_idx]
+            } else {
+                0.0
+            };
+            if lv > rv {
+                dhash |= 1u64 << bit;
+            }
+            bit += 1;
+        }
+    }
+
+    let aspect = dims
+        .filter(|(_, dh)| *dh > 0)
+        .map(|(dw, dh)| dw as f32 / dh as f32)
+        .unwrap_or(1.0);
+
+    Some(VisualSignature {
+        dhash,
+        hue_hist,
+        dark_frac: dark_cnt / total_px,
+        light_frac: light_cnt / total_px,
+        gray_frac: gray_cnt / total_px,
+        warm_brown_frac: brown_cnt / total_px,
+        avg_sat: sat_sum / total_px,
+        avg_lum: lum_sum / total_px,
+        has_alpha: found_alpha,
+        aspect,
+        dims,
+    })
+}
+
+fn compare_visual_sigs(
+    a: &VisualSignature,
+    b: &VisualSignature,
+    reasons: &mut Vec<&'static str>,
+) -> f64 {
+    let dist = (a.dhash ^ b.dhash).count_ones();
+    let dhash_sim = 1.0 - (dist as f64 / 64.0);
+
+    // Histogram intersection for color palette similarity
+    let mut pal_inter = 0.0f64;
+    for i in 0..12 {
+        pal_inter += a.hue_hist[i].min(b.hue_hist[i]) as f64;
+    }
+    let lum_sim = 1.0 - (a.avg_lum - b.avg_lum).abs().min(1.0) as f64;
+    let sat_sim = 1.0 - (a.avg_sat - b.avg_sat).abs().min(1.0) as f64;
+    let palette_sim = pal_inter * 0.65 + lum_sim * 0.2 + sat_sim * 0.15;
+
+    let aspect_ratio = (a.aspect.max(0.05) / b.aspect.max(0.05)).max(b.aspect.max(0.05) / a.aspect.max(0.05));
+    let aspect_sim = (1.0 / aspect_ratio as f64).clamp(0.0, 1.0);
+
+    if dist <= 6 {
+        push_reason(reasons, "near duplicate");
+    } else if dhash_sim >= 0.72 {
+        push_reason(reasons, "similar layout");
+    }
+    if pal_inter >= 0.52 {
+        push_reason(reasons, "matching colors");
+    }
+    if aspect_sim >= 0.90 {
+        push_reason(reasons, "same aspect");
+    }
+
+    (0.55 * dhash_sim + 0.35 * palette_sim + 0.10 * aspect_sim).clamp(0.0, 1.0)
+}
+
+fn score_visual_attributes(
+    sig: &VisualSignature,
+    q: &VisualQuery,
+    reasons: &mut Vec<&'static str>,
+) -> f64 {
+    let mut total = 0.0f64;
+    let mut checks = 0usize;
+    let mut hits = 0usize;
+
+    if !q.hue_bins.is_empty() {
+        checks += 1;
+        let mass: f32 = q.hue_bins.iter().map(|&b| sig.hue_hist[b]).sum();
+        if mass >= 0.24 && sig.avg_sat >= 0.16 {
+            hits += 1;
+            total += (mass as f64 * 90.0).min(68.0);
+            push_reason(reasons, "color");
+        }
+    }
+    if q.want_warm_brown {
+        checks += 1;
+        if sig.warm_brown_frac >= 0.18 {
+            hits += 1;
+            total += (sig.warm_brown_frac as f64 * 120.0).min(56.0);
+            push_reason(reasons, "color");
+        }
+    }
+    if q.want_dark {
+        checks += 1;
+        if sig.avg_lum <= 0.36 || sig.dark_frac >= 0.45 {
+            hits += 1;
+            total += ((1.0 - sig.avg_lum as f64) * 58.0).min(54.0);
+            push_reason(reasons, "dark");
+        }
+    }
+    if q.want_bright {
+        checks += 1;
+        if sig.avg_lum >= 0.64 || sig.light_frac >= 0.40 {
+            hits += 1;
+            total += (sig.avg_lum as f64 * 58.0).min(54.0);
+            push_reason(reasons, "bright");
+        }
+    }
+    if q.want_gray {
+        checks += 1;
+        if sig.gray_frac >= 0.68 || sig.avg_sat <= 0.14 {
+            hits += 1;
+            total += (sig.gray_frac as f64 * 56.0).min(54.0);
+            push_reason(reasons, "monochrome");
+        }
+    }
+    if q.want_vibrant {
+        checks += 1;
+        if sig.avg_sat >= 0.45 {
+            hits += 1;
+            total += (sig.avg_sat as f64 * 62.0).min(52.0);
+            push_reason(reasons, "vibrant");
+        }
+    }
+    if q.want_alpha {
+        checks += 1;
+        if sig.has_alpha {
+            hits += 1;
+            total += 48.0;
+            push_reason(reasons, "alpha");
+        }
+    }
+    if let Some(ref asp) = q.aspect {
+        checks += 1;
+        let ok = match asp {
+            AspectIntent::Landscape => sig.aspect >= 1.2,
+            AspectIntent::Portrait => sig.aspect <= 0.85,
+            AspectIntent::Square => (0.85..=1.18).contains(&sig.aspect),
+            AspectIntent::Panoramic => sig.aspect >= 2.0,
+        };
+        if ok {
+            hits += 1;
+            total += 40.0;
+            push_reason(reasons, "aspect");
+        }
+    }
+    if let Some(ref res) = q.res {
+        checks += 1;
+        if let Some((dw, dh)) = sig.dims {
+            let ok = match res {
+                ResIntent::HighRes => dw.max(dh) >= 1280,
+                ResIntent::SmallIcon => dw.max(dh) <= 512,
+            };
+            if ok {
+                hits += 1;
+                total += 36.0;
+                push_reason(reasons, "resolution");
+            }
+        }
+    }
+
+    if checks > 0 && hits == 0 {
+        return 0.0;
+    }
+    if checks > 1 && hits == checks {
+        total += 16.0;
+    }
+    total
+}
+
+/// Lightweight safe header parser returning `(width, height)` for PNG, GIF, BMP, and JPEG.
+fn read_image_dims(path: &Path) -> Option<(u32, u32)> {
+    let mut file = File::open(path).ok()?;
+    let mut buf = [0u8; 64];
+    let n = file.read(&mut buf).ok()?;
+    if n < 10 {
+        return None;
+    }
+    // PNG: 8-byte sig + IHDR length + "IHDR" + u32 BE width + u32 BE height
+    if n >= 24 && buf.get(..8) == Some(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+        let w = u32::from_be_bytes([buf[16], buf[17], buf[18], buf[19]]);
+        let h = u32::from_be_bytes([buf[20], buf[21], buf[22], buf[23]]);
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+    // GIF: "GIF87a"/"GIF89a" + u16 LE width + u16 LE height
+    if n >= 10 && (buf.get(..6) == Some(b"GIF87a") || buf.get(..6) == Some(b"GIF89a")) {
+        let w = u16::from_le_bytes([buf[6], buf[7]]) as u32;
+        let h = u16::from_le_bytes([buf[8], buf[9]]) as u32;
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+    // BMP: "BM" + ... + i32 LE width @ 18 + i32 LE height @ 22
+    if n >= 26 && buf.get(..2) == Some(b"BM") {
+        let w = i32::from_le_bytes([buf[18], buf[19], buf[20], buf[21]]).unsigned_abs();
+        let h = i32::from_le_bytes([buf[22], buf[23], buf[24], buf[25]]).unsigned_abs();
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+    // JPEG: scan SOF0..SOF3 markers up to first 64 KiB
+    if buf.get(..2) == Some(&[0xFF, 0xD8]) {
+        let mut f = File::open(path).ok()?;
+        let mut jbuf = Vec::new();
+        let mut handle = f.by_ref().take(65_536);
+        handle.read_to_end(&mut jbuf).ok()?;
+        let mut i = 2usize;
+        while i + 9 < jbuf.len() {
+            if jbuf[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            let marker = jbuf[i + 1];
+            if marker == 0xD8 || marker == 0xD9 || marker == 0x01 || (0xD0..=0xD7).contains(&marker)
+            {
+                i += 2;
+                continue;
+            }
+            if marker == 0xFF {
+                i += 1;
+                continue;
+            }
+            let seg_len = u16::from_be_bytes([jbuf[i + 2], jbuf[i + 3]]) as usize;
+            if matches!(marker, 0xC0 | 0xC1 | 0xC2 | 0xC3) && i + 8 < jbuf.len() {
+                let h = u16::from_be_bytes([jbuf[i + 5], jbuf[i + 6]]) as u32;
+                let w = u16::from_be_bytes([jbuf[i + 7], jbuf[i + 8]]) as u32;
+                return (w > 0 && h > 0).then_some((w, h));
+            }
+            if seg_len < 2 {
+                break;
+            }
+            i = i.saturating_add(2 + seg_len);
+        }
+    }
+    None
 }

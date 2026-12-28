@@ -75,6 +75,8 @@ impl Sidebar {
 
         let mode_stack = Stack::new();
         mode_stack.set_vexpand(true);
+        mode_stack.set_transition_type(gtk4::StackTransitionType::Crossfade);
+        mode_stack.set_transition_duration(130);
 
         // ── Places view (Places -> Volumes -> Bookmarks -> Devices) ─────────
         let places_scroller = ScrolledWindow::new();
@@ -263,7 +265,7 @@ impl Sidebar {
 
         if compact {
             self.root.add_css_class("typer-sidebar-compact");
-            self.root.set_width_request(46);
+            self.root.set_width_request(50);
             self.mode_stack.set_visible_child_name("places");
         } else {
             self.root.remove_css_class("typer-sidebar-compact");
