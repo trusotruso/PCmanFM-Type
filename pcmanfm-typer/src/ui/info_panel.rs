@@ -102,7 +102,7 @@ impl InfoPanel {
                         if let Ok(pixbuf) = pb_res {
                             if let Some(target) = img_weak.upgrade() {
                                 let tex = gdk4::Texture::for_pixbuf(&pixbuf);
-                                target.set_from_paintable(Some(&tex));
+                                target.set_paintable(Some(&tex));
                             }
                         }
                     },

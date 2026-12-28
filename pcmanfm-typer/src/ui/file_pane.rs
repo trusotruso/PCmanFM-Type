@@ -1340,7 +1340,7 @@ impl FilePane {
             let key: ThumbKey = (task.path.clone(), task.size, task.modified_secs, task.px);
             if let Some(cached) = self.thumb_cache.borrow().get(&key).cloned() {
                 if let Some(img) = task.img_weak.upgrade() {
-                    img.set_from_paintable(Some(&cached));
+                    img.set_paintable(Some(&cached));
                 }
                 continue;
             }
@@ -1382,7 +1382,7 @@ impl FilePane {
                             }
                             if gen_ref.get() == my_gen {
                                 if let Some(img) = img_weak.upgrade() {
-                                    img.set_from_paintable(Some(&tex));
+                                    img.set_paintable(Some(&tex));
                                 }
                             }
                         }
@@ -1939,7 +1939,7 @@ impl FilePane {
                     let px = (sz * 2).clamp(48, 192);
                     let key: ThumbKey = (entry.path.clone(), entry.size, entry.modified_secs, px);
                     if let Some(cached) = self.thumb_cache.borrow().get(&key).cloned() {
-                        img.set_from_paintable(Some(&cached));
+                        img.set_paintable(Some(&cached));
                     } else {
                         queued_thumbs.push(ThumbTask {
                             path: entry.path.clone(),
