@@ -1,7 +1,9 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use gio::prelude::*;
@@ -9,7 +11,7 @@ use gtk4::prelude::*;
 use gtk4::{
     Align, Box as GtkBox, Button, DragSource, DropTarget, EventControllerKey, FlowBox,
     FlowBoxChild, GestureClick, GestureDrag, Image, Label, ListBox, ListBoxRow, Orientation,
-    Overlay, Popover, ScrolledWindow, SearchEntry, Separator, Stack, WidgetPaintable,
+    Overlay, PolicyType, Popover, ScrolledWindow, SearchEntry, Separator, Stack, WidgetPaintable,
 };
 
 use crate::app_config::{DateFormat, PanePrefs, ViewMode};
@@ -63,6 +65,26 @@ enum SelectionContainer {
     None,
 }
 
+type ThumbKey = (PathBuf, u64, i64, i32);
+
+struct ThumbTask {
+    path: PathBuf,
+    size: u64,
+    modified_secs: i64,
+    px: i32,
+    gen: u64,
+    img_weak: glib::WeakRef<Image>,
+    anchor_weak: glib::WeakRef<gtk4::Widget>,
+    idx: usize,
+}
+
+const MAX_THUMB_BYTES: u64 = 15 * 1024 * 1024;
+const MAX_CONCURRENT_THUMBS: usize = 3;
+const MAX_THUMB_CACHE: usize = 256;
+const FIRST_FLOW_BATCH: usize = 80;
+const FIRST_DETAILS_BATCH: usize = 60;
+const NEXT_CHUNK_BATCH: usize = 48;
+
 #[derive(Clone)]
 pub struct FilePaneState {
     pub path: PathBuf,
@@ -84,6 +106,7 @@ pub struct FilePaneState {
     pub last_item_rclick: Option<Instant>,
     pub typeahead: TypeAheadState,
     show_all_override: Option<PathBuf>,
+    pending_reveal: Option<PathBuf>,
     visible_rows: Vec<FlatRow>,
 }
 
@@ -105,6 +128,11 @@ pub struct FilePane {
     file_monitor: RefCell<Option<gio::FileMonitor>>,
     monitored_path: RefCell<Option<PathBuf>>,
     monitor_refresh_queued: Rc<Cell<bool>>,
+    load_gen: Rc<Cell<u64>>,
+    thumb_queue: Rc<RefCell<Vec<ThumbTask>>>,
+    thumb_in_flight: Rc<Cell<usize>>,
+    thumb_cache: Rc<RefCell<HashMap<ThumbKey, gdk4::Texture>>>,
+    thumb_pump_queued: Rc<Cell<bool>>,
     self_weak: RefCell<std::rc::Weak<FilePane>>,
     callbacks: PaneCallbacks,
 }
@@ -147,6 +175,7 @@ impl FilePane {
             last_item_rclick: None,
             typeahead: TypeAheadState::default(),
             show_all_override: None,
+            pending_reveal: None,
             visible_rows: Vec::new(),
         }));
 
@@ -161,7 +190,10 @@ impl FilePane {
         let scroller = ScrolledWindow::new();
         scroller.set_vexpand(true);
         scroller.set_hexpand(true);
+        scroller.set_policy(PolicyType::Never, PolicyType::Automatic);
         let content_box = GtkBox::new(Orientation::Vertical, 0);
+        content_box.set_hexpand(true);
+        content_box.set_halign(Align::Fill);
         scroller.set_child(Some(&content_box));
         overlay.set_child(Some(&scroller));
 
@@ -247,10 +279,33 @@ impl FilePane {
             file_monitor: RefCell::new(None),
             monitored_path: RefCell::new(None),
             monitor_refresh_queued: Rc::new(Cell::new(false)),
+            load_gen: Rc::new(Cell::new(0)),
+            thumb_queue: Rc::new(RefCell::new(Vec::new())),
+            thumb_in_flight: Rc::new(Cell::new(0)),
+            thumb_cache: Rc::new(RefCell::new(HashMap::new())),
+            thumb_pump_queued: Rc::new(Cell::new(false)),
             self_weak: RefCell::new(std::rc::Weak::new()),
             callbacks,
         });
         *pane.self_weak.borrow_mut() = Rc::downgrade(&pane);
+
+        // Pump visible lazy thumbnails as the user scrolls or resizes the viewport
+        {
+            let sw = Rc::downgrade(&pane);
+            pane.scroller.vadjustment().connect_value_changed(move |_| {
+                if let Some(p) = sw.upgrade() {
+                    p.schedule_thumb_pump();
+                }
+            });
+        }
+        {
+            let sw = Rc::downgrade(&pane);
+            pane.scroller.vadjustment().connect_page_size_notify(move |_| {
+                if let Some(p) = sw.upgrade() {
+                    p.schedule_thumb_pump();
+                }
+            });
+        }
 
         // Pane focus tracking (keeps FlowBox/ListBox child focus intact for native double-click)
         let click_focus = GestureClick::new();
@@ -717,8 +772,11 @@ impl FilePane {
             st.is_trash = false;
             st.selected_path = None;
             st.selected_paths.clear();
+            st.pending_reveal = None;
             st.filter_text.clear();
         }
+        self.load_gen.set(self.load_gen.get().wrapping_add(1));
+        self.thumb_queue.borrow_mut().clear();
         self.filter_entry.set_text("");
         self.filter_bar.set_visible(false);
         self.breadcrumb.set_home(true);
@@ -789,6 +847,7 @@ impl FilePane {
         }
         st.selected_path = None;
         st.selected_paths.clear();
+        st.pending_reveal = None;
         st.filter_text.clear();
         drop(st);
         recents::record_recent_dir(&path);
@@ -805,6 +864,7 @@ impl FilePane {
             st.path = dir;
             st.selected_path = None;
             st.selected_paths.clear();
+            st.pending_reveal = None;
             st.filter_text.clear();
             drop(st);
             self.content_stack.set_visible_child_name("files");
@@ -865,14 +925,15 @@ impl FilePane {
             )
         };
         if let Some(p) = parent {
+            if focus_prev {
+                self.state.borrow_mut().pending_reveal = Some(prev.clone());
+            }
             self.navigate_to(p);
             if focus_prev {
-                {
-                    let mut st = self.state.borrow_mut();
-                    st.selected_path = Some(prev.clone());
-                    st.selected_paths = vec![prev.clone()];
-                }
-                self.update_selection_visuals(Some(&prev));
+                let mut st = self.state.borrow_mut();
+                st.pending_reveal = Some(prev.clone());
+                st.selected_path = Some(prev.clone());
+                st.selected_paths = vec![prev];
             }
         }
     }
@@ -1004,10 +1065,9 @@ impl FilePane {
         if let Some(parent) = target.parent() {
             self.navigate_to(parent.to_path_buf());
             let mut st = self.state.borrow_mut();
+            st.pending_reveal = Some(target.to_path_buf());
             st.selected_path = Some(target.to_path_buf());
             st.selected_paths = vec![target.to_path_buf()];
-            drop(st);
-            self.update_selection_visuals(Some(target));
         }
     }
 
@@ -1024,6 +1084,10 @@ impl FilePane {
     }
 
     pub fn refresh(&self, is_active: bool) {
+        let my_gen = self.load_gen.get().wrapping_add(1);
+        self.load_gen.set(my_gen);
+        self.thumb_queue.borrow_mut().clear();
+
         if self.state.borrow().is_home {
             if let Some(prev) = self.file_monitor.borrow_mut().take() {
                 prev.cancel();
@@ -1057,54 +1121,105 @@ impl FilePane {
             .set_path(&path, is_active, self.callbacks.on_navigate.clone());
         self.ensure_directory_monitor(&path, is_trash);
 
-        let base_entries = if is_trash {
-            vfs::list_trash_entries().unwrap_or_default()
-        } else {
-            match vfs::list_dir(
-                &path,
-                show_hidden,
-                &filter_text,
-                sort_field,
-                sort_dir,
-                dirs_first,
-                prefs.natural_sort,
-                prefs.case_sensitive_sort,
-            ) {
-                Ok(entries) => entries,
-                Err(e) => {
-                    (self.callbacks.on_error)(
-                        "Cannot Open Folder".into(),
-                        format!("{}: {}", path.display(), e),
-                    );
-                    Vec::new()
-                }
-            }
-        };
-
-        let mut rows: Vec<FlatRow> = Vec::new();
-        if view_mode == ViewMode::Details && !is_trash && prefs.expandable_folders {
-            for e in base_entries {
-                flatten_rows(
-                    e,
-                    0,
-                    &expanded,
+        // Read & sort directory completely off the UI thread so large/slow folders never freeze GTK
+        let (tx, rx) = mpsc::channel::<std::result::Result<Vec<FlatRow>, String>>();
+        let path_w = path.clone();
+        let filter_w = filter_text.clone();
+        let expanded_w = expanded;
+        thread::spawn(move || {
+            let res: std::result::Result<Vec<FileEntry>, String> = if is_trash {
+                Ok(vfs::list_trash_entries().unwrap_or_default())
+            } else {
+                vfs::list_dir(
+                    &path_w,
                     show_hidden,
-                    &filter_text,
+                    &filter_w,
                     sort_field,
                     sort_dir,
                     dirs_first,
                     prefs.natural_sort,
                     prefs.case_sensitive_sort,
-                    &mut rows,
-                );
-            }
-        } else {
-            for e in base_entries {
-                rows.push(FlatRow { entry: e, depth: 0 });
-            }
-        }
+                )
+                .map_err(|e| e.to_string())
+            };
+            let out = res.map(|base_entries| {
+                let mut rows = Vec::with_capacity(base_entries.len());
+                if view_mode == ViewMode::Details && !is_trash && prefs.expandable_folders {
+                    for e in base_entries {
+                        flatten_rows(
+                            e,
+                            0,
+                            &expanded_w,
+                            show_hidden,
+                            &filter_w,
+                            sort_field,
+                            sort_dir,
+                            dirs_first,
+                            prefs.natural_sort,
+                            prefs.case_sensitive_sort,
+                            &mut rows,
+                        );
+                    }
+                } else {
+                    for e in base_entries {
+                        rows.push(FlatRow { entry: e, depth: 0 });
+                    }
+                }
+                rows
+            });
+            let _ = tx.send(out);
+        });
 
+        let sw = self.self_weak.borrow().clone();
+        let path_done = path;
+        let filter_done = filter_text;
+        glib::timeout_add_local(Duration::from_millis(10), move || {
+            let Some(p) = sw.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if p.load_gen.get() != my_gen {
+                return glib::ControlFlow::Break;
+            }
+            match rx.try_recv() {
+                Ok(Ok(rows)) => {
+                    p.populate_rows(my_gen, &path_done, &filter_done, is_trash, view_mode, rows);
+                    glib::ControlFlow::Break
+                }
+                Ok(Err(err_msg)) => {
+                    (p.callbacks.on_error)(
+                        "Cannot Open Folder".into(),
+                        format!("{}: {}", path_done.display(), err_msg),
+                    );
+                    p.populate_rows(
+                        my_gen,
+                        &path_done,
+                        &filter_done,
+                        is_trash,
+                        view_mode,
+                        Vec::new(),
+                    );
+                    glib::ControlFlow::Break
+                }
+                Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+            }
+        });
+    }
+
+    fn populate_rows(
+        &self,
+        my_gen: u64,
+        path: &Path,
+        filter_text: &str,
+        is_trash: bool,
+        view_mode: ViewMode,
+        rows: Vec<FlatRow>,
+    ) {
+        if self.load_gen.get() != my_gen {
+            return;
+        }
         *self.selection_container.borrow_mut() = SelectionContainer::None;
+        self.thumb_queue.borrow_mut().clear();
         while let Some(c) = self.content_box.first_child() {
             self.content_box.remove(&c);
         }
@@ -1124,13 +1239,15 @@ impl FilePane {
             st.visible_rows = Vec::new();
             st.selected_path = None;
             st.selected_paths.clear();
+            st.pending_reveal = None;
             return;
         }
 
-        let show_all = self.state.borrow().show_all_override.as_deref() == Some(path.as_path());
+        let show_all = self.state.borrow().show_all_override.as_deref() == Some(path);
         const MAX_RENDER_ROWS: usize = 1500;
         let total_count = rows.len();
-        let display_rows: &[FlatRow] = if !show_all && total_count > MAX_RENDER_ROWS {
+        let truncated = !show_all && total_count > MAX_RENDER_ROWS;
+        let display_rows: Vec<FlatRow> = if truncated {
             let banner = GtkBox::new(Orientation::Horizontal, 8);
             banner.set_margin_start(10);
             banner.set_margin_end(10);
@@ -1146,7 +1263,7 @@ impl FilePane {
             let show_all_btn = Button::with_label(&format!("Show All {}", total_count));
             show_all_btn.add_css_class("flat");
             let pw = self.self_weak.borrow().clone();
-            let p_cap = path.clone();
+            let p_cap = path.to_path_buf();
             show_all_btn.connect_clicked(move |_| {
                 if let Some(p) = pw.upgrade() {
                     p.state.borrow_mut().show_all_override = Some(p_cap.clone());
@@ -1156,9 +1273,9 @@ impl FilePane {
             banner.append(&blbl);
             banner.append(&show_all_btn);
             self.content_box.append(&banner);
-            &rows[..MAX_RENDER_ROWS]
+            rows.into_iter().take(MAX_RENDER_ROWS).collect()
         } else {
-            &rows[..]
+            rows
         };
 
         let selected_set: HashSet<PathBuf> = self
@@ -1168,13 +1285,113 @@ impl FilePane {
             .iter()
             .cloned()
             .collect();
-        self.state.borrow_mut().visible_rows = display_rows.to_vec();
+        self.state.borrow_mut().visible_rows = display_rows.clone();
 
         match view_mode {
-            ViewMode::Details => self.render_details(display_rows, &selected_set, is_trash),
+            ViewMode::Details => self.render_details(my_gen, display_rows, selected_set, is_trash),
             ViewMode::Icons | ViewMode::Compact => {
-                self.render_flow(display_rows, &selected_set, view_mode == ViewMode::Icons)
+                self.render_flow(my_gen, display_rows, selected_set, view_mode == ViewMode::Icons)
             }
+        }
+    }
+
+    fn schedule_thumb_pump(&self) {
+        if self.thumb_pump_queued.replace(true) {
+            return;
+        }
+        let sw = self.self_weak.borrow().clone();
+        glib::idle_add_local_once(move || {
+            if let Some(p) = sw.upgrade() {
+                p.thumb_pump_queued.set(false);
+                p.pump_thumbs();
+            }
+        });
+    }
+
+    fn pump_thumbs(&self) {
+        if self.thumb_in_flight.get() >= MAX_CONCURRENT_THUMBS {
+            return;
+        }
+        let cur_gen = self.load_gen.get();
+        let vadj = self.scroller.vadjustment();
+        let scroll_y = vadj.value() as f32;
+        let page_h = (vadj.page_size() as f32).max(480.0);
+        let min_y = scroll_y - 250.0;
+        let max_y = scroll_y + page_h + 250.0;
+
+        while self.thumb_in_flight.get() < MAX_CONCURRENT_THUMBS {
+            let next_idx = {
+                let mut q = self.thumb_queue.borrow_mut();
+                q.retain(|t| t.gen == cur_gen && t.img_weak.upgrade().is_some());
+                q.iter().position(|t| {
+                    if let Some(anchor) = t.anchor_weak.upgrade() {
+                        if let Some(b) = anchor.compute_bounds(&self.content_box) {
+                            return b.y() + b.height() >= min_y && b.y() <= max_y;
+                        }
+                    }
+                    // Before first layout pass, kick off the initial visible screenful immediately
+                    t.idx < 36
+                })
+            };
+            let Some(idx) = next_idx else {
+                break;
+            };
+            let task = self.thumb_queue.borrow_mut().remove(idx);
+            let key: ThumbKey = (task.path.clone(), task.size, task.modified_secs, task.px);
+            if let Some(cached) = self.thumb_cache.borrow().get(&key).cloned() {
+                if let Some(img) = task.img_weak.upgrade() {
+                    img.set_from_paintable(Some(&cached));
+                }
+                continue;
+            }
+
+            self.thumb_in_flight.set(self.thumb_in_flight.get() + 1);
+            let in_flight = self.thumb_in_flight.clone();
+            let cache_ref = self.thumb_cache.clone();
+            let gen_ref = self.load_gen.clone();
+            let sw_next = self.self_weak.borrow().clone();
+            let file = gio::File::for_path(&task.path);
+            let px = task.px;
+            let my_gen = task.gen;
+            let img_weak = task.img_weak;
+
+            file.read_async(glib::Priority::LOW, gio::Cancellable::NONE, move |res| {
+                let Ok(stream) = res else {
+                    in_flight.set(in_flight.get().saturating_sub(1));
+                    if let Some(p) = sw_next.upgrade() {
+                        p.schedule_thumb_pump();
+                    }
+                    return;
+                };
+                gdk4::gdk_pixbuf::Pixbuf::from_stream_at_scale_async(
+                    &stream,
+                    px,
+                    px,
+                    true,
+                    gio::Cancellable::NONE,
+                    move |pb_res| {
+                        in_flight.set(in_flight.get().saturating_sub(1));
+                        if let Ok(pixbuf) = pb_res {
+                            let tex = gdk4::Texture::for_pixbuf(&pixbuf);
+                            {
+                                let mut cache = cache_ref.borrow_mut();
+                                if cache.len() >= MAX_THUMB_CACHE {
+                                    cache.clear();
+                                }
+                                cache.insert(key, tex.clone());
+                            }
+                            if gen_ref.get() == my_gen {
+                                if let Some(img) = img_weak.upgrade() {
+                                    img.set_from_paintable(Some(&tex));
+                                }
+                            }
+                        }
+                        if let Some(p) = sw_next.upgrade() {
+                            p.schedule_thumb_pump();
+                        }
+                    },
+                );
+            });
         }
     }
 
@@ -1223,7 +1440,15 @@ impl FilePane {
         }
     }
 
-    fn render_details(&self, rows: &[FlatRow], selected_set: &HashSet<PathBuf>, is_trash: bool) {
+    fn render_details(
+        &self,
+        my_gen: u64,
+        rows: Vec<FlatRow>,
+        selected_set: HashSet<PathBuf>,
+        is_trash: bool,
+    ) {
+        self.scroller
+            .set_policy(PolicyType::Automatic, PolicyType::Automatic);
         let (cur_field, cur_dir, prefs) = {
             let st = self.state.borrow();
             (st.sort_field, st.sort_dir, st.prefs)
@@ -1286,6 +1511,7 @@ impl FilePane {
 
         let list = ListBox::new();
         list.add_css_class("typer-list");
+        list.set_hexpand(true);
         list.set_selection_mode(gtk4::SelectionMode::Multiple);
         list.set_activate_on_single_click(prefs.single_click_open);
 
@@ -1343,10 +1569,73 @@ impl FilePane {
             });
         }
 
-        let mut list_rows: Vec<(PathBuf, ListBoxRow)> = Vec::with_capacity(rows.len());
-        let mut to_select: Vec<ListBoxRow> = Vec::new();
+        *self.selection_container.borrow_mut() =
+            SelectionContainer::List(list.clone(), Vec::with_capacity(rows.len()));
+        self.content_box.append(&list);
 
-        for row_data in rows {
+        let rows_rc = Rc::new(rows);
+        let sel_rc = Rc::new(selected_set);
+        let first_end = rows_rc.len().min(FIRST_DETAILS_BATCH);
+        self.append_details_batch(&list, &rows_rc[..first_end], &sel_rc, is_trash, show_exp, rel_date, prefs);
+
+        if first_end >= rows_rc.len() {
+            if let Some(rev) = self.state.borrow_mut().pending_reveal.take() {
+                self.update_selection_visuals(Some(&rev));
+            }
+            return;
+        }
+
+        let sw = self.self_weak.borrow().clone();
+        let list_c = list;
+        let cursor = Rc::new(Cell::new(first_end));
+        glib::idle_add_local(move || {
+            let Some(p) = sw.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if p.load_gen.get() != my_gen {
+                return glib::ControlFlow::Break;
+            }
+            let start = cursor.get();
+            let end = (start + NEXT_CHUNK_BATCH).min(rows_rc.len());
+            if start < end {
+                p.append_details_batch(
+                    &list_c,
+                    &rows_rc[start..end],
+                    &sel_rc,
+                    is_trash,
+                    show_exp,
+                    rel_date,
+                    prefs,
+                );
+                cursor.set(end);
+            }
+            if end >= rows_rc.len() {
+                if let Some(rev) = p.state.borrow_mut().pending_reveal.take() {
+                    p.update_selection_visuals(Some(&rev));
+                }
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_details_batch(
+        &self,
+        list: &ListBox,
+        batch: &[FlatRow],
+        selected_set: &HashSet<PathBuf>,
+        is_trash: bool,
+        show_exp: bool,
+        rel_date: bool,
+        prefs: PanePrefs,
+    ) {
+        let mut new_items: Vec<(PathBuf, ListBoxRow)> = Vec::with_capacity(batch.len());
+        let mut to_select: Vec<ListBoxRow> = Vec::new();
+        let expanded_snap = self.state.borrow().expanded.clone();
+
+        for row_data in batch {
             let entry = &row_data.entry;
             let row_box = GtkBox::new(Orientation::Horizontal, 6);
             row_box.add_css_class("typer-row");
@@ -1354,7 +1643,7 @@ impl FilePane {
 
             if show_exp {
                 if entry.is_dir {
-                    let expanded = self.state.borrow().expanded.contains(&entry.path);
+                    let expanded = expanded_snap.contains(&entry.path);
                     let exp_btn = Button::from_icon_name(if expanded {
                         "pan-down-symbolic"
                     } else {
@@ -1448,25 +1737,39 @@ impl FilePane {
             if selected_set.contains(&entry.path) {
                 to_select.push(lrow.clone());
             }
-            list_rows.push((entry.path.clone(), lrow.clone()));
+            new_items.push((entry.path.clone(), lrow.clone()));
             list.append(&lrow);
         }
 
+        if let SelectionContainer::List(_, ref mut items) = *self.selection_container.borrow_mut() {
+            items.extend(new_items);
+        }
         for r in to_select {
             list.select_row(Some(&r));
         }
-        *self.selection_container.borrow_mut() = SelectionContainer::List(list.clone(), list_rows);
-        self.content_box.append(&list);
     }
 
-    fn render_flow(&self, rows: &[FlatRow], selected_set: &HashSet<PathBuf>, is_icons: bool) {
+    fn render_flow(
+        &self,
+        my_gen: u64,
+        rows: Vec<FlatRow>,
+        selected_set: HashSet<PathBuf>,
+        is_icons: bool,
+    ) {
+        // Horizontal PolicyType::Never guarantees FlowBox wraps into a responsive multi-column grid
+        self.scroller
+            .set_policy(PolicyType::Never, PolicyType::Automatic);
         let prefs = self.state.borrow().prefs;
         let flow = FlowBox::new();
+        flow.set_orientation(Orientation::Horizontal);
         flow.set_selection_mode(gtk4::SelectionMode::Multiple);
         flow.set_activate_on_single_click(prefs.single_click_open);
         flow.set_homogeneous(true);
+        flow.set_hexpand(true);
+        flow.set_halign(Align::Fill);
         flow.set_valign(Align::Start);
-        flow.set_max_children_per_line(14);
+        flow.set_min_children_per_line(1);
+        flow.set_max_children_per_line(32);
         flow.set_row_spacing(6);
         flow.set_column_spacing(8);
         flow.set_margin_start(8);
@@ -1529,39 +1832,128 @@ impl FilePane {
         }
 
         let is_trash = self.state.borrow().is_trash;
-        let mut flow_items: Vec<(PathBuf, FlowBoxChild)> = Vec::with_capacity(rows.len());
-        let mut to_select: Vec<FlowBoxChild> = Vec::new();
-        let mut thumb_count = 0usize;
-        const MAX_INLINE_THUMBS: usize = 80;
-        const MAX_THUMB_BYTES: u64 = 15 * 1024 * 1024;
+        *self.selection_container.borrow_mut() =
+            SelectionContainer::Flow(flow.clone(), Vec::with_capacity(rows.len()));
+        self.content_box.append(&flow);
 
-        for row_data in rows {
+        let rows_rc = Rc::new(rows);
+        let sel_rc = Rc::new(selected_set);
+        let first_end = rows_rc.len().min(FIRST_FLOW_BATCH);
+        self.append_flow_batch(
+            my_gen,
+            &flow,
+            0,
+            &rows_rc[..first_end],
+            &sel_rc,
+            is_icons,
+            is_trash,
+            prefs,
+        );
+        self.schedule_thumb_pump();
+
+        if first_end >= rows_rc.len() {
+            if let Some(rev) = self.state.borrow_mut().pending_reveal.take() {
+                self.update_selection_visuals(Some(&rev));
+            }
+            return;
+        }
+
+        let sw = self.self_weak.borrow().clone();
+        let flow_c = flow;
+        let cursor = Rc::new(Cell::new(first_end));
+        glib::idle_add_local(move || {
+            let Some(p) = sw.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if p.load_gen.get() != my_gen {
+                return glib::ControlFlow::Break;
+            }
+            let start = cursor.get();
+            let end = (start + NEXT_CHUNK_BATCH).min(rows_rc.len());
+            if start < end {
+                p.append_flow_batch(
+                    my_gen,
+                    &flow_c,
+                    start,
+                    &rows_rc[start..end],
+                    &sel_rc,
+                    is_icons,
+                    is_trash,
+                    prefs,
+                );
+                cursor.set(end);
+            }
+            if end >= rows_rc.len() {
+                if let Some(rev) = p.state.borrow_mut().pending_reveal.take() {
+                    p.update_selection_visuals(Some(&rev));
+                }
+                p.schedule_thumb_pump();
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_flow_batch(
+        &self,
+        my_gen: u64,
+        flow: &FlowBox,
+        start_idx: usize,
+        batch: &[FlatRow],
+        selected_set: &HashSet<PathBuf>,
+        is_icons: bool,
+        is_trash: bool,
+        prefs: PanePrefs,
+    ) {
+        let mut new_items: Vec<(PathBuf, FlowBoxChild)> = Vec::with_capacity(batch.len());
+        let mut to_select: Vec<FlowBoxChild> = Vec::new();
+        let mut queued_thumbs: Vec<ThumbTask> = Vec::new();
+
+        for (offset, row_data) in batch.iter().enumerate() {
             let entry = &row_data.entry;
+            let fchild = FlowBoxChild::new();
+            fchild.set_halign(Align::Fill);
+            fchild.set_valign(Align::Start);
+
             let cell = if is_icons {
                 let sz = prefs.icon_size_px.clamp(24, 96) as i32;
                 let b = GtkBox::new(Orientation::Vertical, 4);
                 b.add_css_class("typer-icon-cell");
-                b.set_width_request((sz + 44).max(80));
+                b.set_width_request((sz + 44).max(88));
+                b.set_halign(Align::Center);
+
+                // Always use gtk4::Image (locked to sz×sz) so full-res images never expand FlowBox columns
+                let img = Image::from_icon_name(icon_name_for(entry));
+                img.set_pixel_size(sz);
+                img.set_halign(Align::Center);
+                b.append(&img);
+
                 if prefs.show_icon_thumbnails
                     && !is_trash
                     && entry.is_image()
                     && entry.size > 0
                     && entry.size <= MAX_THUMB_BYTES
-                    && thumb_count < MAX_INLINE_THUMBS
                 {
-                    thumb_count += 1;
-                    let pic = gtk4::Picture::for_filename(&entry.path);
-                    pic.set_can_shrink(true);
-                    pic.set_content_fit(gtk4::ContentFit::Cover);
-                    pic.set_size_request(sz, sz);
-                    pic.set_halign(Align::Center);
-                    b.append(&pic);
-                } else {
-                    let img = Image::from_icon_name(icon_name_for(entry));
-                    img.set_pixel_size(sz);
-                    img.set_halign(Align::Center);
-                    b.append(&img);
+                    let px = (sz * 2).clamp(48, 192);
+                    let key: ThumbKey = (entry.path.clone(), entry.size, entry.modified_secs, px);
+                    if let Some(cached) = self.thumb_cache.borrow().get(&key).cloned() {
+                        img.set_from_paintable(Some(&cached));
+                    } else {
+                        queued_thumbs.push(ThumbTask {
+                            path: entry.path.clone(),
+                            size: entry.size,
+                            modified_secs: entry.modified_secs,
+                            px,
+                            gen: my_gen,
+                            img_weak: img.downgrade(),
+                            anchor_weak: fchild.clone().upcast::<gtk4::Widget>().downgrade(),
+                            idx: start_idx + offset,
+                        });
+                    }
                 }
+
                 let lbl = Label::new(Some(&entry.name));
                 lbl.set_max_width_chars(((sz + 44) / 7).clamp(11, 20));
                 lbl.set_wrap(true);
@@ -1576,7 +1968,7 @@ impl FilePane {
                 let sz = prefs.compact_icon_size_px.clamp(16, 48) as i32;
                 let b = GtkBox::new(Orientation::Horizontal, 6);
                 b.add_css_class("typer-row");
-                b.set_width_request((154 + sz).max(170));
+                b.set_width_request((154 + sz).max(176));
                 let img = Image::from_icon_name(icon_name_for(entry));
                 img.set_pixel_size(sz);
                 let lbl = Label::new(Some(&entry.name));
@@ -1587,7 +1979,6 @@ impl FilePane {
                 b
             };
 
-            let fchild = FlowBoxChild::new();
             fchild.set_child(Some(&cell));
             self.attach_item_interactions(&fchild, &cell, entry, is_trash, {
                 let fb_sel = flow.clone();
@@ -1600,15 +1991,19 @@ impl FilePane {
             if selected_set.contains(&entry.path) {
                 to_select.push(fchild.clone());
             }
-            flow_items.push((entry.path.clone(), fchild.clone()));
+            new_items.push((entry.path.clone(), fchild.clone()));
             flow.insert(&fchild, -1);
         }
 
+        if !queued_thumbs.is_empty() {
+            self.thumb_queue.borrow_mut().extend(queued_thumbs);
+        }
+        if let SelectionContainer::Flow(_, ref mut items) = *self.selection_container.borrow_mut() {
+            items.extend(new_items);
+        }
         for c in to_select {
             flow.select_child(&c);
         }
-        *self.selection_container.borrow_mut() = SelectionContainer::Flow(flow.clone(), flow_items);
-        self.content_box.append(&flow);
     }
 
     fn attach_item_interactions<W: IsA<gtk4::Widget>>(

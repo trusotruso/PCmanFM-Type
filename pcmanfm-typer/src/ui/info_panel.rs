@@ -1,10 +1,9 @@
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use gio::prelude::*;
 use gtk4::prelude::*;
-use gtk4::{
-    Align, Box as GtkBox, Button, Image, Label, Orientation, Picture, ScrolledWindow, Separator,
-};
+use gtk4::{Align, Box as GtkBox, Button, Image, Label, Orientation, ScrolledWindow, Separator};
 
 use crate::app_config::DateFormat;
 use crate::kdeconnect::{self, KdeDevice};
@@ -82,11 +81,33 @@ impl InfoPanel {
     ) {
         self.clear();
 
-        if preview_images && entry.is_image() {
-            let pic = Picture::for_filename(&entry.path);
-            pic.set_can_shrink(true);
-            pic.set_height_request(150);
-            self.body.append(&pic);
+        if preview_images && entry.is_image() && entry.size > 0 && entry.size <= 15 * 1024 * 1024 {
+            let img = Image::from_icon_name(icon_name_for(entry));
+            img.set_pixel_size(140);
+            img.set_margin_top(8);
+            img.set_margin_bottom(8);
+            self.body.append(&img);
+
+            let img_weak = img.downgrade();
+            let file = gio::File::for_path(&entry.path);
+            file.read_async(glib::Priority::LOW, gio::Cancellable::NONE, move |res| {
+                let Ok(stream) = res else { return };
+                gdk4::gdk_pixbuf::Pixbuf::from_stream_at_scale_async(
+                    &stream,
+                    280,
+                    280,
+                    true,
+                    gio::Cancellable::NONE,
+                    move |pb_res| {
+                        if let Ok(pixbuf) = pb_res {
+                            if let Some(target) = img_weak.upgrade() {
+                                let tex = gdk4::Texture::for_pixbuf(&pixbuf);
+                                target.set_from_paintable(Some(&tex));
+                            }
+                        }
+                    },
+                );
+            });
         } else if preview_text {
             if let Some(preview) = vfs::read_preview_text(&entry.path, 600) {
                 let pre = Label::new(Some(&preview));
@@ -122,14 +143,27 @@ impl InfoPanel {
 
         self.body.append(&Separator::new(Orientation::Horizontal));
 
-        let size_val = if entry.is_dir {
-            let (count, total) = vfs::compute_folder_stats(&entry.path);
-            format!("{} items · {}", count, vfs::format_bytes_with(total, use_si_units))
+        if entry.is_dir {
+            let size_lbl = self.add_meta_row("Size", "Calculating…");
+            let lbl_weak = size_lbl.downgrade();
+            let dir_path = entry.path.clone();
+            kdeconnect::run_async(
+                move || vfs::compute_folder_stats(&dir_path),
+                move |(count, total)| {
+                    if let Some(lbl) = lbl_weak.upgrade() {
+                        lbl.set_text(&format!(
+                            "{} items · {}",
+                            count,
+                            vfs::format_bytes_with(total, use_si_units)
+                        ));
+                    }
+                },
+            );
         } else {
-            vfs::format_bytes_with(entry.size, use_si_units)
-        };
+            let size_val = vfs::format_bytes_with(entry.size, use_si_units);
+            self.add_meta_row("Size", &size_val);
+        }
         let rel_date = date_format == DateFormat::Relative;
-        self.add_meta_row("Size", &size_val);
         self.add_meta_row("Modified", &vfs::format_date_with(entry.modified_secs, rel_date));
         self.add_meta_row(
             "Permissions",
@@ -188,7 +222,7 @@ impl InfoPanel {
         self.body.append(&trash_btn);
     }
 
-    fn add_meta_row(&self, key: &str, val: &str) {
+    fn add_meta_row(&self, key: &str, val: &str) -> Label {
         let row = GtkBox::new(Orientation::Horizontal, 8);
         let k = Label::new(Some(key));
         k.set_halign(Align::Start);
@@ -201,6 +235,7 @@ impl InfoPanel {
         row.append(&k);
         row.append(&v);
         self.body.append(&row);
+        v
     }
 
     fn clear(&self) {
